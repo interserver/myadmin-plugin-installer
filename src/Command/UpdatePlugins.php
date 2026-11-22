@@ -94,6 +94,9 @@ class UpdatePlugins extends BaseCommand
             return 1;
         }
         $exit = 0;
+        foreach ($result['deregistered'] as $name) {
+            $io->write('  <error>deregistered</error> '.$name.' (ships no MyAdmin plugin class — pruned from both registries, B185)');
+        }
         foreach (['hooks', 'plugins'] as $file) {
             $r = $result[$file];
             $io->write(sprintf('<comment>%s.json</comment>: +%d / -%d', $file, count($r['added']), count($r['removed'])));

@@ -76,6 +76,19 @@ class PluginScanner
     protected $skipped = [];
 
     /**
+     * Subset of $skipped whose packages are structurally not MyAdmin plugins —
+     * composer.json without psr-4, no psr-4 mapping to src/, or no Plugin class
+     * exposing getHooks() (e.g. an interface that merely shares the name). These
+     * differ from packages that THREW during evaluation: a thrower is usually a
+     * live module whose constants are absent in a Composer process, so its existing
+     * entries are retained; a structural non-plugin can never dispatch anything, so
+     * its stale rows are pruned from both registries (B185: php-http/client-common).
+     *
+     * @var array<string, string>
+     */
+    protected $structuralSkipped = [];
+
+    /**
      * @param string $vendorDir absolute path to vendor/
      * @param string $configDir absolute path to include/config/
      */
@@ -141,13 +154,13 @@ class PluginScanner
     {
         $base = $this->vendorDir.'/'.$package;
         if (!file_exists($base.'/src/Plugin.php') || !file_exists($base.'/composer.json')) {
-            $this->skipped[$package] = 'missing src/Plugin.php or composer.json';
+            $this->skipStructural($package, 'missing src/Plugin.php or composer.json');
             return null;
         }
         try {
             $composer = json_decode(file_get_contents($base.'/composer.json'), true);
             if (!is_array($composer) || !isset($composer['autoload']['psr-4'])) {
-                $this->skipped[$package] = 'composer.json has no autoload.psr-4 section';
+                $this->skipStructural($package, 'composer.json has no autoload.psr-4 section');
                 return null;
             }
             $namespace = null;
@@ -158,13 +171,13 @@ class PluginScanner
                 }
             }
             if ($namespace === null) {
-                $this->skipped[$package] = 'no psr-4 namespace mapped to src/';
+                $this->skipStructural($package, 'no psr-4 namespace mapped to src/');
                 return null;
             }
             include_once $base.'/src/Plugin.php';
             $class = $namespace.'Plugin';
             if (!class_exists($class, false) || !method_exists($class, 'getHooks')) {
-                $this->skipped[$package] = 'no '.$class.'::getHooks()';
+                $this->skipStructural($package, 'no '.$class.'::getHooks()');
                 return null;
             }
             $hooks = call_user_func([$class, 'getHooks']);
@@ -197,6 +210,7 @@ class PluginScanner
     public function scan()
     {
         $this->skipped = [];
+        $this->structuralSkipped = [];
         $plugins = [];
         foreach ($this->discoverPackages() as $package) {
             $plugin = $this->loadPlugin($package);
@@ -205,6 +219,75 @@ class PluginScanner
             }
         }
         return $plugins;
+    }
+
+    /**
+     * Records a skip that means "this package is structurally not a MyAdmin plugin".
+     *
+     * The package stays in $skipped (every skip must remain visible in the report)
+     * and additionally lands in $structuralSkipped, whose keys are pruned from the
+     * rebuilt registries instead of being retained.
+     *
+     * @param string $package
+     * @param string $reason
+     * @return void
+     */
+    protected function skipStructural($package, $reason)
+    {
+        $this->skipped[$package] = $reason;
+        $this->structuralSkipped[$package] = $reason;
+    }
+
+    /**
+     * Packages skipped as structural non-plugins by the most recent scan.
+     *
+     * RETURNS: array<string, string> package name => reason.
+     *
+     * @return array<string, string>
+     */
+    public function getStructuralSkipped()
+    {
+        return $this->structuralSkipped;
+    }
+
+    /**
+     * B113: is a scanned plugin inert — a silent no-op when "installed"?
+     *
+     * A plugin whose getHooks() map is empty registers zero listeners (and carries
+     * no function.requirements entries), so the admin Plugins page advertising it as
+     * installable/enabled is a lie operators cannot see through. The rebuild marks
+     * such rows enabled:false + inert:true instead of carrying operator state.
+     *
+     * @param array $plugin plugin data as produced by loadPlugin()
+     * @return bool
+     */
+    public static function isInertPlugin(array $plugin)
+    {
+        $hooks = isset($plugin['hooks']) ? $plugin['hooks'] : null;
+        return is_array($hooks) && $hooks === [] && !array_key_exists('function.requirements', $hooks);
+    }
+
+    /**
+     * §5-16: canonical composer key for plugin-validator counting.
+     *
+     * plugins.json has historically carried both `detain/<x>` and `detain/myadmin-<x>`
+     * spellings pointing at ONE vendor directory; a validator that counts per alias
+     * row double-counts. The scanner keys on the real directory (so the bare alias
+     * rows are pruned by disk presence), and this helper collapses the pair for any
+     * census that must dedupe "unique vendor dirs" the way B113's does.
+     *
+     * INPUT:   $package — "vendor/name" as keyed in the registries.
+     * RETURNS: string — the alias-collapsed key.
+     *
+     * @param string $package
+     * @return string
+     */
+    public static function canonicalPackageKey($package)
+    {
+        if (preg_match('#^detain/myadmin-(.+)$#', $package, $m) === 1) {
+            return 'detain/'.$m[1];
+        }
+        return $package;
     }
 
     /**
@@ -247,14 +330,17 @@ class PluginScanner
      * @param array<string, array> $plugins
      * @param array<string, array> $existing
      * @param array<int, string>   $present
+     * @param array<int, string>   $structural — packages present on disk but proven not to
+     *                      be MyAdmin plugins; their stale rows are pruned (B185).
      * @return array<string, array>
      */
-    public function buildHooks(array $plugins, array $existing = [], array $present = [])
+    public function buildHooks(array $plugins, array $existing = [], array $present = [], array $structural = [])
     {
         $presentSet = array_flip($present);
+        $structuralSet = array_flip($structural);
         $hooks = [];
         foreach ($existing as $package => $entry) {
-            if (isset($presentSet[$package]) && is_array($entry)) {
+            if (isset($presentSet[$package]) && !isset($structuralSet[$package]) && is_array($entry)) {
                 $hooks[$package] = $entry;
             }
         }
@@ -278,14 +364,16 @@ class PluginScanner
      * @param array<string, array> $plugins
      * @param array<string, array> $existing
      * @param array<int, string>   $present
+     * @param array<int, string>   $structural — non-plugin packages whose stale rows are pruned.
      * @return array<string, array>
      */
-    public function buildPlugins(array $plugins, array $existing = [], array $present = [])
+    public function buildPlugins(array $plugins, array $existing = [], array $present = [], array $structural = [])
     {
         $presentSet = array_flip($present);
+        $structuralSet = array_flip($structural);
         $out = [];
         foreach ($existing as $package => $entry) {
-            if (isset($presentSet[$package]) && is_array($entry)) {
+            if (isset($presentSet[$package]) && !isset($structuralSet[$package]) && is_array($entry)) {
                 $out[$package] = $entry;
             }
         }
@@ -294,7 +382,15 @@ class PluginScanner
             if (isset($existing[$package]) && is_array($existing[$package]) && array_key_exists('enabled', $existing[$package])) {
                 $enabled = $existing[$package]['enabled'];
             }
-            $out[$package] = array_merge(['enabled' => $enabled], $plugin);
+            // B113: an inert shell must never advertise itself as installable/enabled —
+            // operator state is overridden, and the row carries the reason visibly.
+            // ('inert' is recomputed every scan, so a later real getHooks() clears it.)
+            $inert = self::isInertPlugin($plugin);
+            $row = array_merge(['enabled' => $inert ? false : $enabled], $plugin);
+            if ($inert) {
+                $row['inert'] = true;
+            }
+            $out[$package] = $row;
         }
         return $out;
     }
@@ -372,6 +468,7 @@ class PluginScanner
      * INPUT:   $dryRun — when true, compute and report but write nothing.
      * RETURNS: array{
      *              scanned: int, present: int, retained: int, skipped: array<string,string>,
+     *              deregistered: string[],
      *              hooks: array{written: bool, added: string[], removed: string[]},
      *              plugins: array{written: bool, added: string[], removed: string[]}
      *          }
@@ -397,14 +494,17 @@ class PluginScanner
         $existingHooks = self::readJson($hooksPath);
         $existingPlugins = self::readJson($pluginsPath);
 
-        $newHooks = $this->buildHooks($plugins, $existingHooks, $present);
-        $newPlugins = $this->buildPlugins($plugins, $existingPlugins, $present);
+        $newHooks = $this->buildHooks($plugins, $existingHooks, $present, array_keys($this->structuralSkipped));
+        $newPlugins = $this->buildPlugins($plugins, $existingPlugins, $present, array_keys($this->structuralSkipped));
+        $registryKeys = array_unique(array_merge(array_keys($existingHooks), array_keys($existingPlugins)));
+        $deregistered = array_values(array_intersect($registryKeys, array_keys($this->structuralSkipped)));
 
         $result = [
             'scanned' => count($plugins),
             'present' => count($present),
             'retained' => count($present) - count($plugins),
             'skipped' => $this->skipped,
+            'deregistered' => $deregistered,
             'hooks' => [
                 'written' => false,
                 'added' => array_values(array_diff(array_keys($newHooks), array_keys($existingHooks))),
