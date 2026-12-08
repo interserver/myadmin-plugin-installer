@@ -144,7 +144,7 @@ This package is on the shared contract harness from `detain/myadmin-plugin-insta
 `--force --write` to re-emit it), never hand-edit it.
 
 The harness **executes** the plugin: it defines the bare constants the class body references
-and then calls `getHooks()`, `getSettings()`, `getMenu()`, `apiRegister()` and — for
+and then calls `getHooks()`, `getSettings()`, `getMenu()` and — for
 `type=service` packages — the activate/deactivate/change-ip/queue handlers, for real.
 
 **So do not write reflection-only tests for the plugin class.** Asserting a handler exists,
@@ -368,7 +368,7 @@ MD;
 
 ## Service lifecycle (this package is `type=service`)
 
-`ContractTest` extends `ServicePluginTestCase`, which adds the assertions the eighteen shared
+`ContractTest` extends `ServicePluginTestCase`, which adds the assertions the shared
 inspectors cannot make: it drives `getActivate()`, `getDeactivate()`, `getChangeIp()` and
 `getQueue()` **twice** — once for a service type this plugin owns and once for a type it does
 not — and asserts it acts on the first and stays inert for the second.

@@ -87,9 +87,9 @@ class TierB9bHookKeysDispatched implements PluginInspector
      * the key's prefix; the answer is yes exactly when the key is dispatched from a literal
      * string, because a literal dispatch fires regardless of who is listening. So "global"
      * and "dispatched verbatim" name one set, and the two hand-maintained lists that used to
-     * express it had already drifted — A-7 carried six of these nine, and false-failed
-     * `licenses.deactivate_key` with the words "a prefix nothing dispatches to" while this
-     * class, in the same run, reported that key as dispatched.
+     * express it had already drifted — A-7 carried six of the nine this list then held, and
+     * false-failed `licenses.deactivate_key` with the words "a prefix nothing dispatches to"
+     * while this class, in the same run, reported that key as dispatched.
      *
      * The obligation the class docblock states — *anyone adding a dispatch site adds it
      * here* — therefore now covers A-7 as well. Adding a key here widens what A-7 accepts
@@ -102,6 +102,11 @@ class TierB9bHookKeysDispatched implements PluginInspector
      * `include/licenses/deactivate_license_by_ip.php` and
      * `include/licenses/license.functions.inc.php`.
      *
+     * `api.register` is no longer here. Its only dispatch site was core's
+     * `api_register_init()` in `include/Api/api.functions.inc.php`, which went with the SOAP
+     * API (core `plan_soap_removal.md`, S3), so a plugin still wiring a handler to it now
+     * fails this inspector as dead code, which is what that handler is.
+     *
      * @var array<int,string>
      */
     const LITERAL_KEYS = [
@@ -110,7 +115,6 @@ class TierB9bHookKeysDispatched implements PluginInspector
         'system.settings',
         'mailinglist.subscribe',
         'function.requirements',
-        'api.register',
         'licenses.deactivate_key',
         'licenses.deactivate_ip',
         'licenses.change_ip',

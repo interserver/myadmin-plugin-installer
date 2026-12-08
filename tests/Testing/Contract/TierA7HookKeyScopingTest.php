@@ -139,14 +139,16 @@ class TierA7HookKeyScopingTest extends TestCase
     }
 
     /**
-     * The six core-wide events, spelled out as a fixture. The other three entries in the
+     * The five core-wide events, spelled out as a fixture. (There were six until
+     * `api.register` went with core's SOAP API; see
+     * {@see testLeftoverApiRegisterHookIsNoLongerGlobal}.) The other three entries in the
      * vocabulary — core's literal `licenses.*` dispatches — are covered by
      * {@see testKeysCoreDispatchesLiterallyAreAcceptedUnderAnyModule} below, and the whole
      * vocabulary is swept by {@see HookKeyVocabularyTest}.
      *
      * @return void
      */
-    public function testTheSixCoreWideGlobalKeysAreAccepted()
+    public function testTheFiveCoreWideGlobalKeysAreAccepted()
     {
         $this->assertSame([], $this->inspect(TierA7FixtureAllGlobals::class));
     }
@@ -268,6 +270,23 @@ class TierA7HookKeyScopingTest extends TestCase
             $this->assertFalse($finding->context()['dispatched']);
             $this->assertStringContainsString('nothing dispatches to', $finding->message());
         }
+    }
+
+    /**
+     * `api.register` was global while core's `api_register_init()` dispatched it; that
+     * function went with the SOAP API, so the key is no longer in the vocabulary A-7 aliases.
+     * A module plugin still registering it is now held to its prefix, which nothing dispatches.
+     *
+     * @return void
+     */
+    public function testLeftoverApiRegisterHookIsNoLongerGlobal()
+    {
+        $this->assertFalse(TierA7HookKeyScoping::isGlobalKey('api.register'));
+        $finding = $this->soleFailure($this->inspect(TierA7FixtureSoapEra::class));
+        $this->assertSame('prefix-mismatch', $finding->context()['problem']);
+        $this->assertSame('api.register', $finding->context()['key']);
+        $this->assertFalse($finding->context()['dispatched']);
+        $this->assertStringContainsString('nothing dispatches to', $finding->message());
     }
 
     // -----------------------------------------------------------------------
@@ -432,9 +451,25 @@ class TierA7FixtureAllGlobals
             'system.settings' => [__CLASS__, 'a'],
             'function.requirements' => [__CLASS__, 'b'],
             'ui.menu' => [__CLASS__, 'c'],
-            'api.register' => [__CLASS__, 'd'],
             'account.activated' => [__CLASS__, 'e'],
             'mailinglist.subscribe' => [__CLASS__, 'f'],
+        ];
+    }
+}
+
+class TierA7FixtureSoapEra
+{
+    public static $module = 'a7vps';
+
+    /**
+     * @return array<string,array<int,string>>
+     */
+    public static function getHooks()
+    {
+        return [
+            'api.register' => [__CLASS__, 'apiRegister'],
+            'function.requirements' => [__CLASS__, 'getRequirements'],
+            'a7vps.settings' => [__CLASS__, 'getSettings'],
         ];
     }
 }

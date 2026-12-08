@@ -210,6 +210,31 @@ Core's flag-independent input rule (`rejectInput()`, at most 128 bytes, not `S<d
 An envelope in test data, or anything on `FakeApp::secrets()` / `secretBox()`, throws: plugin tests
 must carry plaintext.
 
+### 2.10 The SOAP `api.register` surface is gone (unreleased)
+
+Core deleted its SOAP API (core `plan_soap_removal.md`, S3): `include/Api/api.functions.inc.php`,
+whose `api_register_init()` was the only thing that ever dispatched `api.register`, no longer
+exists, and the nine plugins that wired an `apiRegister()` handler to it drop the hook and the
+method. The harness follows:
+
+- `api.register` is out of `TierB9bHookKeysDispatched::LITERAL_KEYS`, and so out of A-7's
+  global vocabulary (it aliases that constant). A plugin that still registers it fails B-9b
+  ("never dispatched") and, under any `$module`, A-7 ("a prefix nothing dispatches to"). That
+  is the intended verdict: the handler is dead code.
+- B-16 (`TierB16ApiRegisterExecute`, "apiRegister() executes") is deleted with its self-tests.
+  Its subject has no dispatcher, so it could only ever answer not-applicable. The catalogue is
+  A-1 … A-9, B-9, B-9b, B-10 … B-15: one data set fewer in every plugin's `ContractTest`.
+- The `api_register()`, `api_register_array()` and `api_register_array_array()` stubs, their
+  sink `Fakes\FakeApi` and `Harness::api()` are deleted. `Harness::set('api', …)` now throws
+  like any unknown fake name.
+- `ContractTestGenerator` and `SkillDoc` no longer mention `apiRegister()`, and no longer name
+  the catalogue's size. Committed `ContractTest.php` files still carry the old docblock until
+  they are regenerated with `--force`; only the comment differs, and `myadmin:scaffold-tests`
+  reports it as a note, not as a failure.
+
+Order matters: release this only after the nine plugins have dropped the hook, or B-9b and A-7
+turn those repos red.
+
 ## 3. Things that will bite you
 
 ### 3.1 Constants are immutable — plan for it up front

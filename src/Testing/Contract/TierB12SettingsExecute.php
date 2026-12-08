@@ -349,9 +349,8 @@ class TierB12SettingsExecute implements PluginInspector
      * {@see orphaned()} for why that distinction is worth the paragraph it takes to defend.
      *
      * The structural half of the question — which keys name this class's `getSettings` — is
-     * {@see HookTargetIndex}'s, shared with {@see TierB16ApiRegisterExecute}, which asks the
-     * identical question about `apiRegister`. Only the *wording* stays here: the sentence a
-     * reader needs is about settings pages, not about hook tables.
+     * {@see HookTargetIndex}'s. Only the *wording* stays here: the sentence a reader needs is
+     * about settings pages, not about hook tables.
      *
      * Reading the table *after* the handler ran cannot manufacture a verdict either way,
      * because the caller has already snapshotted what the handler registered. Belt and

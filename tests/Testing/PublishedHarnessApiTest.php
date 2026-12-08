@@ -162,7 +162,7 @@ class PublishedHarnessApiTest extends TestCase
     {
         $this->assertTrue(
             is_subclass_of(ServicePluginTestCase::class, PluginContractTestCase::class),
-            'a type=service package must be held to the eighteen shared inspectors as well'
+            'a type=service package must be held to the shared inspectors as well'
         );
         $this->assertTrue(is_subclass_of(PluginContractTestCase::class, TestCase::class));
     }
@@ -199,6 +199,10 @@ class PublishedHarnessApiTest extends TestCase
      * The catalogue's own size is part of the contract: a repo's suite going from 19 tests to
      * 17 because two inspectors were quietly dropped is a coverage loss no consumer would
      * notice, since the build stays green and just does less.
+     *
+     * B-16 (`apiRegister()` executes) was removed deliberately, not silently: its subject, the
+     * `api.register` event, has no dispatcher since core deleted the SOAP API, so the
+     * inspector could only ever answer not-applicable. See docs/testing-harness.md §2.10.
      */
     public function testTheInspectorCatalogueDoesNotShrinkSilently(): void
     {
@@ -210,7 +214,7 @@ class PublishedHarnessApiTest extends TestCase
 
         $this->assertSame(
             ['A-1', 'A-2', 'A-3', 'A-4', 'A-5', 'A-6', 'A-7', 'A-8', 'A-9',
-             'B-10', 'B-11', 'B-12', 'B-13', 'B-14', 'B-15', 'B-16', 'B-9', 'B-9b'],
+             'B-10', 'B-11', 'B-12', 'B-13', 'B-14', 'B-15', 'B-9', 'B-9b'],
             $ids,
             'the published catalogue changed; removing an inspector silently reduces what 69 repos check'
         );

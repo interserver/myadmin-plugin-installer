@@ -64,14 +64,26 @@ class TierB9bHookKeysDispatchedTest extends TestCase
             'system.settings',
             'mailinglist.subscribe',
             'function.requirements',
-            'api.register',
             'licenses.deactivate_key',
             'licenses.deactivate_ip',
             'licenses.change_ip',
         ] as $expected) {
             $this->assertContains($expected, $keys);
         }
-        $this->assertCount(9, $keys);
+        $this->assertCount(8, $keys);
+    }
+
+    /**
+     * Core's only `api.register` dispatch was `api_register_init()`, deleted with the SOAP
+     * API. Putting the key back would make every plugin that still wires an `apiRegister()`
+     * handler read as healthy while that handler can never run.
+     *
+     * @return void
+     */
+    public function testApiRegisterIsNoLongerDispatched()
+    {
+        $this->assertNotContains('api.register', $this->inspector->dispatchedKeys());
+        $this->assertFalse($this->inspector->isDispatched('api.register'));
     }
 
     /**
@@ -163,6 +175,21 @@ class TierB9bHookKeysDispatchedTest extends TestCase
             $this->assertTrue($finding->isFailure());
             $this->assertStringContainsString('never dispatched', $finding->message());
         }
+    }
+
+    /**
+     * The shape the nine SOAP-era plugins had: a live hook table plus an `api.register`
+     * entry. Only that entry is dead, so only it is reported, as a failure.
+     *
+     * @return void
+     */
+    public function testLeftoverApiRegisterHookIsReportedAsNeverDispatched()
+    {
+        $findings = $this->inspect(TierB9bSoapEraPlugin::class);
+        $this->assertCount(1, $findings);
+        $this->assertTrue($findings[0]->isFailure());
+        $this->assertSame('api.register', $findings[0]->context()['hook']);
+        $this->assertStringContainsString('never dispatched', $findings[0]->message());
     }
 
     /**
@@ -291,6 +318,24 @@ class TierB9bMixedPlugin
             'system.settings' => [__CLASS__, 'getSettings'],
             'plugin.install' => [__CLASS__, 'getInstall'],
             'licenses.change_ip' => [__CLASS__, 'getChangeIp'],
+        ];
+    }
+}
+
+class TierB9bSoapEraPlugin
+{
+    public static $module = 'vps';
+
+    /**
+     * @return array<string,array<int,string>>
+     */
+    public static function getHooks()
+    {
+        return [
+            'api.register' => [__CLASS__, 'apiRegister'],
+            'function.requirements' => [__CLASS__, 'getRequirements'],
+            'vps.load_processing' => [__CLASS__, 'loadProcessing'],
+            'vps.settings' => [__CLASS__, 'getSettings'],
         ];
     }
 }

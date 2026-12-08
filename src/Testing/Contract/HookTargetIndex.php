@@ -13,13 +13,13 @@ namespace MyAdmin\Plugins\Testing\Contract;
  * **does anything in `getHooks()` actually register this handler?**
  *
  * ---------------------------------------------------------------------------------
- * WHY THIS IS SHARED AND NOT COPIED
+ * WHY THIS IS ITS OWN CLASS
  * ---------------------------------------------------------------------------------
  * {@see TierB12SettingsExecute} needs it to decide whether "registered nothing" is a defect
- * or a vacuous complaint about a body core never runs;
- * {@see TierB16ApiRegisterExecute} needs the identical decision for `apiRegister()`. The rule
- * is small but subtly wrong in three easy ways, and each way is a wrong verdict rather than a
- * crash:
+ * or a vacuous complaint about a body core never runs. It was shared with B-16, which asked
+ * the identical question about `apiRegister()` until it was removed with core's SOAP API;
+ * the next inspector that executes a handler needs it too. The rule is small but subtly
+ * wrong in three easy ways, and each way is a wrong verdict rather than a crash:
  *
  *  - **Keying on a fixed hook name.** For `getSettings` that is wrong by a factor of three —
  *    only 14 of the 56 packages that register the handler use `system.settings`; the other 42
@@ -31,7 +31,7 @@ namespace MyAdmin\Plugins\Testing\Contract;
  *    which nothing is a `[class, method]` pair cannot answer the question at all; saying "not
  *    registered" there is a guess, and A-8 owns the malformed values.
  *
- * Three copies of that would be three chances to get one of them wrong, and a wrong answer
+ * Every copy of that would be another chance to get one of them wrong, and a wrong answer
  * here silently flips a matrix cell between `fail` and `o`.
  *
  * ---------------------------------------------------------------------------------
@@ -39,8 +39,8 @@ namespace MyAdmin\Plugins\Testing\Contract;
  * ---------------------------------------------------------------------------------
  * It returns **facts**, not {@see Finding}s. Every caller words its own findings, because the
  * sentence a reader needs is about that caller's assertion ("an empty settings page core can
- * never render", "an API surface nothing dispatches to") and not about hook tables. Sharing
- * the words as well as the rule is how one defect ends up described in two columns.
+ * never render") and not about hook tables. Sharing the words as well as the rule is how
+ * one defect ends up described in two columns.
  *
  * The table is read through {@see TierA5HooksAreIdempotent::hookTable()} rather than by
  * calling `getHooks()` here, for the reason that helper exists: two inspectors that

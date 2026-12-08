@@ -102,7 +102,7 @@ use MyAdmin\\Plugins\\Testing\\{$base};
  * ---------------------------------------------------------------------------------
  * This is a new file, not a replacement. Every pre-existing test in this package is
  * kept exactly as it was: the catalogue below runs *alongside* them, so the package
- * gains the 18 fleet-wide contract inspectors without giving up a single assertion it
+ * gains the fleet-wide contract inspectors without giving up a single assertion it
  * already had. Some coverage is therefore duplicated -- deliberately, because losing
  * an assertion nobody has re-read is the more expensive mistake.
  *
@@ -112,7 +112,7 @@ use MyAdmin\\Plugins\\Testing\\{$base};
  * {@see {$base}} executes this plugin rather than reading it: it primes
  * the bare constants the class body references, resolves every requirement path it
  * registers against the filesystem, checks each hook key is one core actually
- * dispatches, and runs getSettings()/getMenu()/apiRegister() for real. A dangling
+ * dispatches, and runs getSettings()/getMenu() for real. A dangling
  * registration or an undispatched hook key fails here even though it is invisible to
  * an assertion that only reads the registration table.{$serviceNote}
  *
@@ -150,7 +150,7 @@ PHP;
     private function serviceNote()
     {
         return " Because this is a `type=service` plugin, the base class is\n"
-            .' * {@see ServicePluginTestCase}: the same eighteen inspectors, plus the assertions that drive'."\n"
+            .' * {@see ServicePluginTestCase}: the same shared inspectors, plus the assertions that drive'."\n"
             .' * getActivate()/getDeactivate()/getChangeIp()/getQueue() for a service type this plugin owns'."\n"
             .' * and again for one it does not, checking it acts on the first and stays inert for the second.';
     }
