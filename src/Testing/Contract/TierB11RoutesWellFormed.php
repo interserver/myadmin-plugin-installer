@@ -104,9 +104,31 @@ use ReflectionMethod;
  *  5. **no duplicate path within one plugin** — the loader stores `$this->routes[$path] = ...`,
  *     so a repeat registration discards the earlier one with no diagnostic. FAILURE.
  *
+ *  6. **a native handler can be served** (core plan_psr.md K5.2, K8.3a) — a string handler
+ *     containing a backslash is a native handler class to MyAdmin's router
+ *     (`HandlerResolver::isNativeHandler()`), registered with `Loader::add_handler()` and an
+ *     empty source: a valid route target, not a function name. Three things about one are
+ *     real breaks, each a 500 on every request to the route, and FAIL: the name is not a
+ *     namespaced class name once its leading `\` are trimmed (`HandlerResolver::make()`
+ *     refuses it before any lookup); the route type may not have a native handler
+ *     ({@see NATIVE_TYPES}, plus `public`/`public_file` only with the `['public' => true]`
+ *     option, `HandlerResolver::allowsType()`); and the class is missing although a Composer
+ *     autoloader in this environment claims its namespace. When no autoloader claims the
+ *     namespace (a core class seen from a plugin's own CI, say) the class cannot be judged
+ *     here and that is a NOTICE, never a failure. The class is looked up with Composer's
+ *     `ClassLoader::findFile()` and never loaded: loading it could fatal on an interface
+ *     (`Psr\Http\Server\RequestHandlerInterface`) the plugin's test environment lacks.
+ *  7. **no registration is refused or throws** (core plan_psr.md K8.2) — the Loader refuses a
+ *     call with more arguments than the method declares (`ArgumentCountError`, so a route
+ *     option is never dropped silently), and `add_handler()` is typed. A refused or throwing
+ *     call fatals MyAdmin wherever `function.requirements` runs, which is every request. In
+ *     `execute` mode such a handler throws and the inspector falls back to `source-scan`,
+ *     which reports each such call site as a FAILURE.
+ *
  * Deliberately **not** asserted: whether the handler file exists, and whether the source path
  * resolves. That is Tier-B-9/B-10's subject; B-11 observes the registered route, they observe
- * what it points at.
+ * what it points at. Nor are route options judged beyond what a native handler needs: their
+ * vocabulary (`middleware`, `fallback`, `legacy`) is MyAdmin's, and its route-table tests own it.
  *
  * ---------------------------------------------------------------------------------
  * THE HANDLER RUNS UNDER A BUFFER, AND THIS INSPECTOR REPORTS WHAT IT PRINTS (R-8)
@@ -160,6 +182,30 @@ class TierB11RoutesWellFormed implements PluginInspector
         'client_ajax', 'public_ajax', 'admin_ajax',
         'client_api', 'admin_api', 'public_api',
     ];
+
+    /**
+     * Route types that may have a native handler: MyAdmin's
+     * `MyAdmin\Http\Kernel\HandlerResolver::NATIVE_TYPES` (core plan_psr.md K5.2).
+     *
+     * @var array<int,string>
+     */
+    const NATIVE_TYPES = ['client', 'admin', 'client_api', 'admin_api', 'public_api', 'client_ajax'];
+
+    /**
+     * Route types that may have a native handler only with the `['public' => true]` option:
+     * `HandlerResolver::OPT_IN_PUBLIC_TYPES`.
+     *
+     * @var array<int,string>
+     */
+    const OPT_IN_PUBLIC_TYPES = ['public', 'public_file'];
+
+    /**
+     * A class name, optionally namespaced: MyAdmin's `RouteTable::CLASS_NAME` without the
+     * optional leading backslash, which is trimmed first.
+     *
+     * @var string
+     */
+    const CLASS_NAME = '/^[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*(?:\\\\[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*)*\z/';
 
     /**
      * Hook key the `Loader` is dispatched on.
@@ -225,7 +271,15 @@ class TierB11RoutesWellFormed implements PluginInspector
             )];
         }
         $observed = $this->observe($subject, $handler);
-        $findings = $this->outputFindings($subject, $handler, $observed['output']);
+        $findings = array_merge(
+            $this->outputFindings($subject, $handler, $observed['output']),
+            $observed['findings']
+        );
+        if ($observed['registrations'] === [] && $observed['findings'] !== []) {
+            // every route call site was refused or threw: the failures say so, and "registers
+            // no routes" would be false
+            return $findings;
+        }
         if ($observed['registrations'] === []) {
             $context = [
                 'class' => $subject->pluginClass(),
@@ -340,7 +394,7 @@ class TierB11RoutesWellFormed implements PluginInspector
      *
      * @param PluginSubject $subject
      * @param string        $handler
-     * @return array{registrations:array<int,array<string,mixed>>,mode:string,emptyReason:string,observed:bool,output:string}
+     * @return array{registrations:array<int,array<string,mixed>>,mode:string,emptyReason:string,observed:bool,output:string,findings:array<int,Finding>}
      */
     private function observe(PluginSubject $subject, $handler)
     {
@@ -352,6 +406,7 @@ class TierB11RoutesWellFormed implements PluginInspector
                 'emptyReason' => self::NO_ROUTES,
                 'observed' => true,
                 'output' => $executed['output'],
+                'findings' => [],
             ];
         }
         // A handler that printed and *then* threw still printed. The mode falls back to
@@ -392,7 +447,7 @@ class TierB11RoutesWellFormed implements PluginInspector
      *
      * @param PluginSubject $subject
      * @param string        $handler
-     * @return array{registrations:array<int,array<string,mixed>>,mode:string,emptyReason:string,observed:bool}
+     * @return array{registrations:array<int,array<string,mixed>>,mode:string,emptyReason:string,observed:bool,findings:array<int,Finding>}
      */
     private function scanSource(PluginSubject $subject, $handler)
     {
@@ -404,6 +459,7 @@ class TierB11RoutesWellFormed implements PluginInspector
                 'mode' => 'source-scan',
                 'emptyReason' => 'handler could not be executed and the plugin has no readable source file',
                 'observed' => false,
+                'findings' => [],
             ];
         }
         $calls = TierB11RouteCallScanner::scanFile($file);
@@ -416,22 +472,42 @@ class TierB11RoutesWellFormed implements PluginInspector
                 'mode' => 'source-scan',
                 'emptyReason' => self::NO_ROUTES,
                 'observed' => true,
+                'findings' => [],
             ];
         }
         $loader = new TierB11RecordingLoader();
         $unresolved = 0;
+        $findings = [];
         foreach ($calls as $call) {
+            $refused = $this->refusedArity($loader, $call);
+            if ($refused !== null) {
+                $findings[] = $refused;
+                continue;
+            }
             if (!$call['resolved'] || !$this->callable($loader, $call)) {
                 $unresolved++;
                 continue;
             }
             $loader->setCurrentLine($call['line']);
-            call_user_func_array([$loader, $call['helper']], $call['args']);
+            try {
+                call_user_func_array([$loader, $call['helper']], $call['args']);
+            } catch (\Throwable $e) {
+                // A literal call the real Loader throws on is the plugin's defect, and an
+                // inspector must never throw: report it at its line.
+                $findings[] = Finding::failure(
+                    $this->id(),
+                    'route registration '.$call['helper'].'() throws '.get_class($e).': '.$e->getMessage()
+                        .'; MyAdmin runs this call wherever "'.self::REQUIREMENTS_HOOK.'" fires, which is every'
+                        .' request',
+                    ['mode' => 'source-scan', 'line' => $call['line'], 'helper' => $call['helper']]
+                );
+            }
         }
         $loader->setCurrentLine(null);
         $registrations = $loader->registrations();
         return [
             'registrations' => $registrations,
+            'findings' => $findings,
             'mode' => 'source-scan',
             // Unresolved call sites are routes this inspector knows exist and cannot read.
             // That is a coverage hole, so it stays a skip even though the scan itself
@@ -442,6 +518,42 @@ class TierB11RoutesWellFormed implements PluginInspector
                 : self::NO_ROUTES,
             'observed' => $unresolved === 0,
         ];
+    }
+
+    /**
+     * The failure for a call site passing more arguments than the method declares, or null.
+     *
+     * Judged from the argument count alone, so a call whose arguments are not literals is
+     * still caught. An unpacked argument (`...$args`) may pass none, so only the arguments
+     * that are not unpacked are counted: a call is refused when those alone are too many.
+     *
+     * @param TierB11RecordingLoader $loader
+     * @param array<string,mixed>    $call
+     * @return Finding|null
+     */
+    private function refusedArity(TierB11RecordingLoader $loader, array $call)
+    {
+        $unpacked = isset($call['spread']) ? (int)$call['spread'] : 0;
+        $passed = $call['argCount'] - $unpacked;
+        $method = new ReflectionMethod($loader, $call['helper']);
+        if ($method->isVariadic() || $passed <= $method->getNumberOfParameters()) {
+            return null;
+        }
+        return Finding::failure(
+            $this->id(),
+            'route registration passes '.($unpacked > 0 ? 'at least ' : '').$passed.' arguments to '.$call['helper'].'(), which takes at most '
+                .$method->getNumberOfParameters().'; the Loader refuses the call with an ArgumentCountError rather'
+                .' than drop the extra argument (a route option would otherwise vanish silently), and MyAdmin runs'
+                .' this call wherever "'.self::REQUIREMENTS_HOOK.'" fires, which is every request. Route options'
+                .' go in add_handler()\'s fifth argument',
+            [
+                'mode' => 'source-scan',
+                'line' => $call['line'],
+                'helper' => $call['helper'],
+                'argCount' => $call['argCount'],
+                'maxArgs' => $method->getNumberOfParameters(),
+            ]
+        );
     }
 
     /**
@@ -480,7 +592,8 @@ class TierB11RoutesWellFormed implements PluginInspector
                 $this->checkPath($registration, $context),
                 $this->checkHandler($registration, $context),
                 $this->checkMethods($registration, $context),
-                $this->checkType($registration, $context)
+                $this->checkType($registration, $context),
+                $this->checkNativeHandler($registration, $context)
             );
             if (!is_string($registration['path'])) {
                 continue;
@@ -631,5 +744,97 @@ class TierB11RoutesWellFormed implements PluginInspector
                 .'permission buckets, so the route drops out of the session and admin gates',
             $context
         )];
+    }
+
+    /**
+     * Assertion 6: a native handler (a string handler with a backslash) can be served.
+     *
+     * @param array<string,mixed> $registration
+     * @param array<string,mixed> $context
+     * @return array<int,Finding>
+     */
+    private function checkNativeHandler(array $registration, array $context)
+    {
+        $handler = $registration['function'];
+        if (!is_string($handler) || strpos($handler, '\\') === false) {
+            return [];
+        }
+        $context += ['handler' => $handler];
+        $class = ltrim($handler, '\\');
+        if (strpos($class, '\\') === false || preg_match(self::CLASS_NAME, $class) !== 1) {
+            return [Finding::failure(
+                $this->id(),
+                'route handler "'.$handler.'" contains a backslash, so MyAdmin\'s router treats it as a native'
+                    .' handler class, but it is not a namespaced class name; the router refuses to build it'
+                    .' (HandlerResolver::make()) and the route answers 500',
+                $context
+            )];
+        }
+        $findings = [];
+        $type = $registration['type'];
+        $options = isset($registration['options']) && is_array($registration['options']) ? $registration['options'] : [];
+        $allowed = is_string($type) && (in_array($type, self::NATIVE_TYPES, true)
+            || (in_array($type, self::OPT_IN_PUBLIC_TYPES, true) && ($options['public'] ?? false) === true));
+        if (!$allowed && is_string($type) && in_array($type, self::VALID_TYPES, true)) {
+            $findings[] = Finding::failure(
+                $this->id(),
+                'route type "'.$type.'" may not have a native handler'
+                    .(in_array($type, self::OPT_IN_PUBLIC_TYPES, true)
+                        ? ' unless the route carries the [\'public\' => true] option (add_handler()\'s fifth argument)'
+                        : '')
+                    .'; MyAdmin\'s router refuses the tuple (HandlerResolver::allowsType()) and the route answers 500',
+                $context
+            );
+        }
+        $located = self::locateClass($class);
+        if ($located === 'missing') {
+            $findings[] = Finding::failure(
+                $this->id(),
+                'native handler class "'.$class.'" is not found: a Composer autoloader here claims its namespace'
+                    .' and has no file for it, so the router cannot build it and the route answers 500',
+                $context
+            );
+        } elseif ($located === 'unknown') {
+            $findings[] = Finding::notice(
+                $this->id(),
+                'native handler class "'.$class.'" cannot be looked up here: no Composer autoloader in this'
+                    .' environment claims its namespace, so whether it exists is left to an environment that has it',
+                $context
+            );
+        }
+        return $findings;
+    }
+
+    /**
+     * Where a class is, without loading it: `found`, `missing` or `unknown`.
+     *
+     * `found` when it is already declared or a registered Composer `ClassLoader` has a file for
+     * it; `missing` when one of them claims its namespace (a PSR-4 or PSR-0 prefix, never a
+     * fallback directory) and still has no file; `unknown` otherwise.
+     *
+     * @param string $class without a leading backslash
+     * @return string
+     */
+    private static function locateClass($class)
+    {
+        if (class_exists($class, false) || interface_exists($class, false)) {
+            return 'found';
+        }
+        $claimed = false;
+        foreach (spl_autoload_functions() ?: [] as $autoloader) {
+            if (!is_array($autoloader) || !isset($autoloader[0]) || !$autoloader[0] instanceof \Composer\Autoload\ClassLoader) {
+                continue;
+            }
+            $composer = $autoloader[0];
+            if ($composer->findFile($class) !== false) {
+                return 'found';
+            }
+            foreach (array_merge(array_keys($composer->getPrefixesPsr4()), array_keys($composer->getPrefixes())) as $prefix) {
+                if ($prefix !== '' && strpos($class, (string)$prefix) === 0) {
+                    $claimed = true;
+                }
+            }
+        }
+        return $claimed ? 'missing' : 'unknown';
     }
 }

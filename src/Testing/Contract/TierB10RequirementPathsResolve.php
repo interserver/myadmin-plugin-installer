@@ -585,7 +585,13 @@ class TierB10RequirementPathsResolve implements PluginInspector
         try {
             call_user_func([$target[0], $target[1]], $event);
         } catch (Throwable $e) {
-            if (!$haveRealEvent && $e instanceof \TypeError) {
+            // Only the handler's own parameter type is the missing-GenericEvent case: PHP names
+            // the handler in that TypeError. An ArgumentCountError (also a TypeError), such as
+            // the Loader refusing a surplus argument, or a TypeError from a typed Loader method
+            // such as add_handler(), is the handler's own failure and is reported as one below.
+            if (!$haveRealEvent && $e instanceof \TypeError && !$e instanceof \ArgumentCountError
+                && strpos($e->getMessage(), $target[0].'::'.$target[1].'()') !== false
+            ) {
                 return Finding::skipped(
                     self::ID,
                     $eventClass.' is not available in this environment and '.$target[0].'::'

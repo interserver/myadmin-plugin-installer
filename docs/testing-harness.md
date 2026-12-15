@@ -210,7 +210,7 @@ Core's flag-independent input rule (`rejectInput()`, at most 128 bytes, not `S<d
 An envelope in test data, or anything on `FakeApp::secrets()` / `secretBox()`, throws: plugin tests
 must carry plaintext.
 
-### 2.10 The SOAP `api.register` surface is gone (unreleased)
+### 2.10 The SOAP `api.register` surface is gone (v2.7.0)
 
 Core deleted its SOAP API (core `plan_soap_removal.md`, S3): `include/Api/api.functions.inc.php`,
 whose `api_register_init()` was the only thing that ever dispatched `api.register`, no longer
@@ -234,6 +234,77 @@ method. The harness follows:
 
 Order matters: release this only after the nine plugins have dropped the hook, or B-9b and A-7
 turn those repos red.
+
+### 2.11 Native route handlers and route options (v2.8.0)
+
+MyAdmin core's PSR-15 kernel (core `plan_psr.md` K8) serves a route from a **native handler
+class** when the route's handler is a class-name string (a string with a backslash). The
+`Loader` gains the registration call for it, and the harness learns to read it:
+
+- `Loader::add_handler(string $type, string $path, string $class, array $methods, array $options = [])`
+  is a thin wrapper over `add_route_requirement($type, $class, '', $path, $methods)`. A `client`
+  or `client_ajax` route also gets its `'/admin'.$path` twin, as `add_page_requirement()` and
+  `add_ajax_page_requirement()` give theirs. A non-empty `$options` is stored as the route
+  tuple's 4th element (`[$type, $class, $methods, $options]`), which `get_routes()` returns
+  unchanged in shape; consumers reading only `[0..2]` see what they always saw. For the page
+  types `client`/`admin`, a missing `legacy` option is derived from the path's last segment
+  when that is a PHP identifier. The options are written only onto the tuple the call itself
+  stored (same path, type and class), so a subclass whose override stores nothing never gets
+  an options-only entry; when the path holds some other tuple after the call (an override that
+  stored something else, or nothing over an earlier registration), `add_handler()` throws a
+  `LogicException` rather than leave that tuple served without the options.
+- `add_handler()` refuses a class name that is not namespaced (`foo`, `\foo`, `Foo`,
+  `A\B::m`, `A\`) with an `InvalidArgumentException`, as core's `HandlerResolver::make()`
+  refuses it: such a handler would be stored as a legacy tuple, which core serves on some paths
+  without reading its options. A legacy function route goes through `add_route_requirement()`
+  and carries no options.
+- `add_route_requirement()` keeps its five parameters (`TierB11RecordingLoader` overrides it
+  with five; a sixth would be a "must be compatible" fatal). Instead every `add_*` method now
+  **refuses** more arguments than it declares with an `ArgumentCountError`, so a route option
+  passed as a surplus argument is never dropped silently. `get_routes()` still accepts (and
+  ignores) the argument core passes it. Census at release: no call in core or in any package
+  core locks passes a surplus argument.
+- `TierB11RecordingLoader` refuses a surplus argument at its own override too, and records
+  each registration's stored options (`options`, null for a plain tuple).
+- `TierB11RouteCallScanner` reads `Name::class` (resolved against the file's namespace and
+  `use` imports, in both the PHP 8 and the PHP 7.4 token spelling) and `key => value` array
+  literals, so `source-scan` mode replays an `add_handler()` call instead of skipping it.
+  Each call also reports `spread`, how many of its arguments are unpacked with `...`, so a
+  surplus is judged on the others. A trailing comma (`f($a, $b,)`) is not an argument.
+- B-11 accepts a native handler as a route target and fails only real breaks: a backslash name
+  that is not a namespaced class (core's `HandlerResolver::make()` refuses it), a route type
+  that may not have a native handler (`public`/`public_file` only with `['public' => true]`;
+  `admin_ajax`, `public_ajax` never), and a class missing from a namespace a Composer
+  autoloader here claims (looked up with `ClassLoader::findFile()`, never loaded). A namespace
+  nothing here claims is a notice. A call passing surplus arguments, or a literal call the
+  Loader throws on (an `add_handler()` with an un-namespaced class among them), is a failure at
+  its source line instead of an escaped exception. What B-11 cannot see without loading the
+  class is left to core, where a mistake is a 500: whether the class implements
+  `RequestHandlerInterface`, is instantiable, and has constructor parameters the container can
+  resolve. "Fails only real breaks" does not mean "catches every break".
+- B-10 no longer blames a missing `GenericEvent` for a `TypeError` that is not about the
+  handler's own parameter (an `ArgumentCountError` from the refusal, or a `TypeError` from
+  `add_handler()`'s typed parameters); those are reported as what the handler threw.
+- `tools/fleet-test.sh --verify-isolation` counted every repo that did not pass as detecting
+  the planted break, so a run whose clones all failed (no GitHub access) passed. It now exits 0
+  only when every selected repo failed **on the canary** (status `fail` and the canary in its
+  log; `tools/fleet-isolation-verdict.php`), lists the others with their status and keeps the
+  logs. A `--work` dir must be new or empty: a reused one is refused (exit 2) before anything
+  runs, because an earlier run's `results/` and appended `logs/` would be read as this run's,
+  and the verdict also fails when it finds more results than repos were selected. The gate:
+  `tools/fleet-test.sh --verify-isolation --jobs=4 --work=<new dir>` must exit 0, then
+  `tools/fleet-test.sh --jobs=4 --work=<another new dir>` must exit 0.
+- `extra.branch-alias.dev-master` moves from `2.1.x-dev` to `2.8.x-dev`. Core requires this
+  package as `dev-master`, so a plugin that requires `^2.8` (to call `add_handler()`) resolves
+  only through the alias. No plugin raises its constraint until core's lock-ref update is
+  deployed on every host.
+
+> **Do not register a `middleware` option yet.** Until MyAdmin core ships K8.2a/2b (core's
+> k8b: the RouteTable, `route.php`, PageDispatchGuard and RouteOptions changes), a route whose
+> options carry `middleware` must not be registered: core refuses it where native handlers are
+> on, but where they are off (`HTTP_KERNEL_NATIVE`, the per-host rollback) it serves the
+> route's `fallback` without it, and a non-shim `legacy` function on `?choice=` is ungated too.
+> So no route, in core or in a plugin, carries a `middleware` option before k8b is deployed.
 
 ## 3. Things that will bite you
 

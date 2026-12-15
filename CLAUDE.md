@@ -31,7 +31,7 @@ vendor/bin/phpunit --filter testSupports    # single test
 - `src/Installer.php` — extends `LibraryInstaller`. Overrides all 10 `InstallerInterface` methods, each delegating to the parent and **returning its promise**. Claims `myadmin-template`, `myadmin-module`, `myadmin-plugin`, `myadmin-menu`; all resolve to `vendor/`.
 - `src/PluginScanner.php` — discovers `vendor/*/*/src/Plugin.php`, rebuilds `include/config/hooks.json` and `plugins.json`.
 - `src/VendorGuard.php` — detects uncommitted work in source-installed vendor packages.
-- `src/Loader.php` — route registration used by MyAdmin's router.
+- `src/Loader.php` — route registration used by MyAdmin's router. `add_handler()` registers a native handler class (namespaced names only) with route options (the tuple's 4th element); every `add_*` method refuses surplus arguments; `add_route_requirement()` keeps its five parameters (see `docs/testing-harness.md` §2.11).
 - `src/CommandProvider.php` — the only capability Composer 2.10 defines.
 
 **Commands** (`src/Command/`): `myadmin` (read-only status), `myadmin:update-plugins` (rebuild dispatch tables), `myadmin:set-permissions` (apply `extra.writable-*`).
@@ -70,7 +70,9 @@ at once, delivered by a patch release, while this repo's own suite stays green.
 ```bash
 vendor/bin/phpunit                       # this package
 ./tools/fleet-test.sh --limit=5          # the fleet, against this working tree
-./tools/fleet-test.sh --verify-isolation # prove a planted break is actually detected
+./tools/fleet-test.sh --verify-isolation # prove a planted break is actually detected: exit 0 only when
+                                         # every selected repo failed on the canary; a --work dir
+                                         # must be new or empty (a reused one is refused, exit 2)
 php tools/fleet-repos.php --check        # is tools/fleet-repos.json stale?
 php tools/fleet-matrix.php --check       # is docs/phase2-triage-matrix.md stale?
 ```

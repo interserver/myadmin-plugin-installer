@@ -755,6 +755,43 @@ class TierB10RequirementPathsResolveTest extends TestCase
     }
 
     /**
+     * The missing-GenericEvent skip is for the handler's own parameter type only. A TypeError
+     * raised inside the handler (a typed Loader method such as add_handler()) or an
+     * ArgumentCountError (the Loader refusing a surplus argument, core plan_psr.md K8.2) is
+     * the handler's own failure and must say so, not blame the environment.
+     *
+     * @return void
+     */
+    public function testATypeErrorInsideTheHandlerIsNotBlamedOnAMissingGenericEvent()
+    {
+        $root = $this->makeRoot();
+        foreach ([
+            TierB10AddHandlerTypeErrorPlugin::class => 'threw TypeError',
+            TierB10SurplusArgumentPlugin::class => 'threw ArgumentCountError',
+        ] as $class => $expected) {
+            $findings = $this->inspect($class, $root);
+            $this->assertCount(1, $findings);
+            $this->assertTrue($findings[0]->isSkipped());
+            $this->assertStringContainsString($expected, $findings[0]->message());
+            $this->assertStringNotContainsString('type-hints it', $findings[0]->message());
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testAHandlerTypedOnAnUnavailableEventClassIsBlamedOnTheEnvironment()
+    {
+        if (class_exists('Symfony\\Component\\EventDispatcher\\GenericEvent')) {
+            $this->markTestSkipped('GenericEvent is installed, so the handler is given a real one');
+        }
+        $findings = $this->inspect(TierB10TypedHandlerPlugin::class, $this->makeRoot());
+        $this->assertCount(1, $findings);
+        $this->assertTrue($findings[0]->isSkipped());
+        $this->assertStringContainsString('type-hints it', $findings[0]->message());
+    }
+
+    /**
      * @return void
      */
     public function testDanglingHookTargetIsSkippedAndDefersToTierB9()
@@ -1612,5 +1649,65 @@ class TierB10ThrowingHooksPlugin
     public static function getHooks()
     {
         throw new \RuntimeException('hooks exploded');
+    }
+}
+
+class TierB10AddHandlerTypeErrorPlugin
+{
+    /**
+     * @return array<string,array<int,string>>
+     */
+    public static function getHooks()
+    {
+        return ['function.requirements' => [__CLASS__, 'getRequirements']];
+    }
+
+    /**
+     * @param mixed $event
+     * @return void
+     */
+    public static function getRequirements($event)
+    {
+        $event->getSubject()->add_handler('client_api', '/apiv2/x', 'Vendor\\X', 'GET');
+    }
+}
+
+class TierB10SurplusArgumentPlugin
+{
+    /**
+     * @return array<string,array<int,string>>
+     */
+    public static function getHooks()
+    {
+        return ['function.requirements' => [__CLASS__, 'getRequirements']];
+    }
+
+    /**
+     * @param mixed $event
+     * @return void
+     */
+    public static function getRequirements($event)
+    {
+        $event->getSubject()->add_admin_page_requirement('x', '/src/x.php', ['GET'], ['middleware' => ['A' => 'b']]);
+    }
+}
+
+class TierB10TypedHandlerPlugin
+{
+    /**
+     * @return array<string,array<int,string>>
+     */
+    public static function getHooks()
+    {
+        return ['function.requirements' => [__CLASS__, 'getRequirements']];
+    }
+
+    /**
+     * Typed on a class the inspector never passes, as a real plugin is typed on GenericEvent.
+     *
+     * @return void
+     */
+    public static function getRequirements(\DateTimeImmutable $event)
+    {
     }
 }

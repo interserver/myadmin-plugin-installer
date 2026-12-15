@@ -35,6 +35,22 @@ use MyAdmin\Plugins\Loader;
  * Instead each call is replayed onto a *throwaway* `Loader`, whose `get_routes()` then holds
  * exactly one entry: the production-normalised path, type, handler and methods. The
  * normalisation is therefore always the real one.
+ *
+ * ---------------------------------------------------------------------------------
+ * ROUTE OPTIONS AND THE FIVE-PARAMETER OVERRIDE (core plan_psr.md K8)
+ * ---------------------------------------------------------------------------------
+ * The override below keeps `add_route_requirement()`'s five parameters: a sixth would be a
+ * "Declaration ... must be compatible" fatal the moment the parent gained or lost one. A
+ * surplus argument is refused here exactly as the parent refuses it
+ * ({@see Loader::refuseExtraArguments()}): PHP would otherwise drop it at this override
+ * before the parent's own check could see it.
+ *
+ * Route options (the tuple's 4th element) are written by {@see Loader::add_handler()} after
+ * `add_route_requirement()` returns, so the registrations it records do not carry them yet.
+ * {@see add_handler()} therefore lets the parent do all the work and then copies each stored
+ * tuple's 4th element onto the registrations that call produced: the options recorded are the
+ * ones the real Loader stored, never a model of them. Every registration has an `options` key,
+ * null when the stored tuple has no 4th element.
  */
 class TierB11RecordingLoader extends Loader
 {
@@ -65,6 +81,9 @@ class TierB11RecordingLoader extends Loader
      */
     public function add_route_requirement($type, $function, $source = '', $path = false, $methods = false)
     {
+        if (\func_num_args() > 5) {
+            self::refuseExtraArguments(__FUNCTION__, 5, \func_num_args());
+        }
         // `$path === false` makes the parent build `'/'.$function`. When `$function` is a
         // `[class, 'METHOD']` array that is an array-to-string conversion, which under
         // `failOnWarning` would turn a *detected* defect into a suite error. Record the
@@ -75,6 +94,7 @@ class TierB11RecordingLoader extends Loader
                 'type' => $type,
                 'function' => $function,
                 'methods' => $methods,
+                'options' => null,
                 'line' => $this->currentLine,
             ];
             return;
@@ -87,10 +107,36 @@ class TierB11RecordingLoader extends Loader
                 'type' => $route[0],
                 'function' => $route[1],
                 'methods' => $route[2],
+                'options' => null,
                 'line' => $this->currentLine,
             ];
         }
         parent::add_route_requirement($type, $function, $source, $path, $methods);
+    }
+
+    /**
+     * Delegates to the real {@see Loader::add_handler()}, then records the options it stored.
+     *
+     * @param string              $type
+     * @param string              $path
+     * @param string              $class
+     * @param array<int,string>   $methods
+     * @param array<string,mixed> $options
+     * @return void
+     */
+    public function add_handler(string $type, string $path, string $class, array $methods, array $options = [])
+    {
+        if (\func_num_args() > 5) {
+            self::refuseExtraArguments(__FUNCTION__, 5, \func_num_args());
+        }
+        $first = count($this->registrations);
+        parent::add_handler($type, $path, $class, $methods, $options);
+        for ($i = $first, $count = count($this->registrations); $i < $count; $i++) {
+            $stored = is_string($this->registrations[$i]['path']) && isset($this->routes[$this->registrations[$i]['path']])
+                ? $this->routes[$this->registrations[$i]['path']]
+                : null;
+            $this->registrations[$i]['options'] = is_array($stored) && array_key_exists(3, $stored) ? $stored[3] : null;
+        }
     }
 
     /**

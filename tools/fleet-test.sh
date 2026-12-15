@@ -34,8 +34,15 @@
 # A manifest "repo" may be an absolute path instead of owner/name, which is how a planted
 # break is proven against a local checkout rather than by pushing a broken branch.
 #   tools/fleet-test.sh --jobs=4               N repos at a time
-#   tools/fleet-test.sh --work=/path/to/dir    keep the checkouts
+#   tools/fleet-test.sh --work=/path/to/dir    keep the checkouts (the dir must be new or empty)
 #   tools/fleet-test.sh --verify-isolation     prove a planted break is detected, then stop
+#
+# --verify-isolation exits 0 only when EVERY selected repo failed on the planted canary (its
+# status is "fail" and its log holds the canary); a clone or install failure, or a red for any
+# other reason, makes it exit 1 and keeps the logs (tools/fleet-isolation-verdict.php).
+#
+# A --work dir that is not empty is refused (exit 2) before anything runs: an earlier run's
+# results/ and logs/ there would be read as this run's.
 #
 # Exit: 0 nothing NEW is red · 1 a repo went red that tools/fleet-baseline.json does not
 # already account for (or a baselined repo started passing, which makes the entry stale) ·
@@ -66,6 +73,15 @@ for arg in "$@"; do
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
+
+# A reused work dir keeps an earlier run's results/ and logs/ (the logs are appended to), and
+# both the gate and the isolation verdict read every file there: a stale canary result or log
+# line would count for a repo this run never tested. So the dir must be new or empty. Checked
+# before anything else runs, so a refusal clones and writes nothing.
+if [ -e "$WORK" ] && [ -n "$(ls -A "$WORK" 2>/dev/null || echo x)" ]; then
+  echo "work dir $WORK is not empty: a reused work dir keeps old results/ and logs/ (and old clones), so pass a fresh --work" >&2
+  exit 2
+fi
 
 command -v composer >/dev/null || { echo "composer is not on PATH" >&2; exit 2; }
 [ -f "$MANIFEST" ] || { echo "missing $MANIFEST" >&2; exit 2; }
@@ -276,14 +292,17 @@ fi
 }
 
 if [ "$VERIFY" -eq 1 ]; then
-  [ "$KEEP" -eq 0 ] && rm -rf "$WORK"
-  if [ "$bad" -eq 0 ]; then
-    echo "  ISOLATION CHECK FAILED: a renamed inspector changed nothing, so the clones are not"
-    echo "  reading the copied harness. Every green row in a normal run is meaningless."
-    exit 1
+  # Detected means "failed ON THE CANARY", never merely "did not pass": a clone or install
+  # failure never ran the copied harness. See tools/fleet-isolation-verdict.php.
+  php "$ROOT/tools/fleet-isolation-verdict.php" "$WORK" "$total"
+  verdict=$?
+  if [ "$verdict" -eq 0 ]; then
+    [ "$KEEP" -eq 0 ] && rm -rf "$WORK"
+    exit 0
   fi
-  echo "  isolation check passed: the planted break was detected by $bad of $total repos"
-  exit 0
+  echo "  logs kept: $WORK/logs/"
+  [ "$verdict" -eq 1 ] && exit 1
+  exit 2
 fi
 
 if [ -n "$NEW_RED" ]; then
