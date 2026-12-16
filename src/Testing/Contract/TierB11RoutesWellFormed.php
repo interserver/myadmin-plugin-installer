@@ -115,14 +115,16 @@ use ReflectionMethod;
  *     native handler ({@see NATIVE_TYPES}, plus `public`/`public_file` only with the
  *     `['public' => true]` option, `HandlerResolver::allowsType()`); the class is missing
  *     although a Composer autoloader in this environment claims its namespace (or the file
- *     that autoloader maps it to does not declare it, or does not compile); the class does not
- *     implement `Psr\Http\Server\RequestHandlerInterface`; the class cannot be built by
+ *     that autoloader maps it to does not declare it, or does not compile, or the name is
+ *     declared here only in another case, which Composer's file lookup does not find); the
+ *     class does not implement `Psr\Http\Server\RequestHandlerInterface`; the class cannot be built by
  *     `HandlerResolver::make()` from what MyAdmin's container binds (on every route type); and
  *     the route options are malformed ({@see checkOptions()}). A registration that also gives a
  *     source file is a NOTICE: MyAdmin ignores the file (a native handler is autoloaded, never
  *     loaded as a requirement) and serves the route. What this environment cannot answer (no
  *     autoloader claims the namespace, the class needs a core class or the PSR interface to
- *     load) is a NOTICE, never a failure.
+ *     load, a parameter type throws while loading here or needs a class nothing here claims)
+ *     is a NOTICE, never a failure.
  *  7. **no registration is refused or throws** (core plan_psr.md K8.2) — the Loader refuses a
  *     call with more arguments than the method declares (`ArgumentCountError`, so a route
  *     option is never dropped silently), and `add_handler()` is typed. A refused or throwing
@@ -146,7 +148,10 @@ use ReflectionMethod;
  * and it stops exactly where `HandlerResolver::make()` would need the container:
  *
  *  - the class is located without loading (`ClassLoader::findFile()`), then **autoloaded**
- *    (only when located: never through Composer's include path). Loading runs no plugin
+ *    (only when located: never through Composer's include path). A name already declared here
+ *    in another case (PHP's class table ignores case) is located by `findFile()` alone, as a
+ *    production request that has not loaded it would be, so the verdict does not depend on
+ *    what loaded first. Loading runs no plugin
  *    method; it declares the class. A missing parent class or interface is a thrown `Error`
  *    on PHP 7.4+ (`zend_do_link_class()` fetches with `ZEND_FETCH_CLASS_EXCEPTION`), which is
  *    caught and judged: missing from a namespace an autoloader here claims is the plugin's
@@ -169,8 +174,10 @@ use ReflectionMethod;
  *    :260), once per check, so a type whose file does not compile, or that needs a parent
  *    missing from a claimed namespace, or whose file declares something else and would be
  *    included twice in one request, is a FAILURE too ({@see typeLoadBlocker()}). Here a
- *    parameter type is autoloaded once per process, as the handler is; one that cannot load
- *    for another reason is judged by name, or as a subtype of the core class it needs. Not
+ *    parameter type is autoloaded once per process, as the handler is; one that needs a core
+ *    class it extends is judged as a subtype of it; one whose file throws anything else while
+ *    loading here, or that needs a class nothing here claims, is judged by name with a NOTICE
+ *    ({@see typeLoadNotice()}), reported when nothing else blocks the build. Not
  *    mirrored, as it needs the handler's code run: an object default (`= new X()`, PHP 8.1)
  *    that is an identity source on a public route (:271-276).
  *
@@ -986,6 +993,15 @@ class TierB11RoutesWellFormed implements PluginInspector
                     .' and has no file for it, so the router cannot build it and the route answers 500',
                 $context
             );
+        } elseif ($located === 'miscased') {
+            $findings[] = Finding::failure(
+                $this->id(),
+                'native handler class "'.$class.'" is declared here as "'.(new \ReflectionClass($class))->getName()
+                    .'", in a different case: PHP matches declared class names in any case, but Composer\'s file'
+                    .' lookup is case-sensitive and has no file for this spelling, so a request that has not'
+                    .' already loaded the class cannot build it and the route answers 500',
+                $context
+            );
         } elseif ($located === 'unknown') {
             $findings[] = Finding::notice(
                 $this->id(),
@@ -1237,9 +1253,18 @@ class TierB11RoutesWellFormed implements PluginInspector
             )];
         }
         $public = is_string($type) && in_array($type, self::PUBLIC_TYPES, true);
-        $blocker = self::constructionBlocker($reflection, $public);
+        $notices = [];
+        $blocker = self::constructionBlocker($reflection, $public, $notices);
         if ($blocker === null) {
-            return [];
+            $findings = [];
+            foreach ($notices as $notice) {
+                $findings[] = Finding::notice(
+                    $this->id(),
+                    'native handler class "'.$class.'" is judged here without one of its parameter types: '.$notice,
+                    $context
+                );
+            }
+            return $findings;
         }
         return [Finding::failure(
             $this->id(),
@@ -1385,12 +1410,16 @@ class TierB11RoutesWellFormed implements PluginInspector
      * Each of those subtype checks is an `is_a($type, $target, true)` in core, which autoloads the
      * type (:180, :260): what that autoload does in production is a blocker too
      * ({@see typeLoadBlocker()}). `$autoloads` counts them per type, as one request would.
+     * What this environment cannot tell about a type (its file throws while loading here, or it
+     * needs a class nothing here claims) goes into $notices, one per parameter and type; they
+     * matter only when nothing blocks the build, so the caller reports them only then.
      *
-     * @param \ReflectionClass $reflection
-     * @param bool             $public the route type is one of {@see PUBLIC_TYPES}
+     * @param \ReflectionClass     $reflection
+     * @param bool                 $public  the route type is one of {@see PUBLIC_TYPES}
+     * @param array<string,string> $notices filled with what could not be judged here
      * @return string|null
      */
-    private static function constructionBlocker(\ReflectionClass $reflection, $public)
+    private static function constructionBlocker(\ReflectionClass $reflection, $public, array &$notices = [])
     {
         if (!$reflection->isInstantiable()) {
             return 'it is not instantiable (abstract, an interface or trait, or a non-public constructor)';
@@ -1408,9 +1437,12 @@ class TierB11RoutesWellFormed implements PluginInspector
                     if ($named->isBuiltin()) {
                         continue;
                     }
-                    $refused = self::isA($named->getName(), self::PUBLIC_REFUSED_TYPES, $autoloads, $blocker);
+                    $refused = self::isA($named->getName(), self::PUBLIC_REFUSED_TYPES, $autoloads, $blocker, $notice);
                     if ($blocker !== null) {
                         return 'constructor parameter '.$name.' '.$blocker;
+                    }
+                    if ($notice !== null) {
+                        $notices[$name.'|'.strtolower(ltrim($named->getName(), '\\'))] = 'constructor parameter '.$name.' '.$notice;
                     }
                     if ($refused !== null) {
                         return 'constructor parameter '.$name.' asks for '.$refused.', an account identity, role or'
@@ -1419,9 +1451,12 @@ class TierB11RoutesWellFormed implements PluginInspector
                 }
             }
             if ($type instanceof \ReflectionNamedType && !$type->isBuiltin()) {
-                $refused = self::isA($type->getName(), [self::DATABASE_INTERFACE], $autoloads, $blocker);
+                $refused = self::isA($type->getName(), [self::DATABASE_INTERFACE], $autoloads, $blocker, $notice);
                 if ($blocker !== null) {
                     return 'constructor parameter '.$name.' '.$blocker;
+                }
+                if ($notice !== null) {
+                    $notices[$name.'|'.strtolower(ltrim($type->getName(), '\\'))] = 'constructor parameter '.$name.' '.$notice;
                 }
                 if ($refused !== null) {
                     return 'constructor parameter '.$name.' asks for '.self::DATABASE_INTERFACE.', which the router'
@@ -1476,18 +1511,22 @@ class TierB11RoutesWellFormed implements PluginInspector
      * here. What core's own autoloads of it would do is {@see typeLoadBlocker()}'s to say: when
      * it returns a reason, $blocker is set and null is returned. A type that cannot load here
      * because it extends or implements one of $targets that this environment lacks (a core
-     * class, from a plugin's own CI) is taken for a subtype of it; one that cannot load for any
-     * other reason is judged by its name only.
+     * class, from a plugin's own CI) is taken for a subtype of it. One that cannot load for any
+     * other reason this environment cannot judge (its file throws here, or it needs a class no
+     * autoloader here claims) is judged by its name only, and $notice says so
+     * ({@see typeLoadNotice()}).
      *
      * @param string             $name
      * @param array<int,string>  $targets
      * @param array<string,int>  $autoloads core's autoloads of each type so far in this make()
      * @param string|null        $blocker   set to why make() cannot get past this check, or null
+     * @param string|null        $notice    set to what this environment cannot tell, or null
      * @return string|null
      */
-    private static function isA($name, array $targets, array &$autoloads, &$blocker)
+    private static function isA($name, array $targets, array &$autoloads, &$blocker, &$notice = null)
     {
         $blocker = null;
+        $notice = null;
         $name = ltrim($name, '\\');
         foreach ($targets as $target) {
             if (strcasecmp($name, $target) === 0) {
@@ -1504,6 +1543,7 @@ class TierB11RoutesWellFormed implements PluginInspector
         if ($blocker !== null) {
             return null;
         }
+        $notice = self::typeLoadNotice($name, $loaded);
         foreach ($targets as $target) {
             // $name is declared now, so is_a() autoloads nothing ($target is never autoloaded)
             if ($loaded['state'] === 'loaded' && is_a($name, $target, true)) {
@@ -1556,6 +1596,37 @@ class TierB11RoutesWellFormed implements PluginInspector
     }
 
     /**
+     * What this environment cannot tell about a parameter type that does not load here, or null.
+     *
+     * Core autoloads the type for its checks (`is_a()`, HandlerResolver.php:180, :260), so what
+     * the load throws there ends the request with a 500. Here it may be the environment, as for
+     * the handler class itself ({@see checkHandlerClass()}): a file that throws anything but a
+     * `ParseError` or a class-not-found while loading, or a parent, interface or trait that no
+     * autoloader here claims (a MyAdmin core class seen from a plugin's own CI). A NOTICE, and the
+     * type is judged by its name only. A missing class a claimed namespace has no file for is
+     * {@see typeLoadBlocker()}'s, a failure.
+     *
+     * @param string                                            $name
+     * @param array{state:string,detail:string,redeclares:bool} $loaded
+     * @return string|null
+     */
+    private static function typeLoadNotice($name, array $loaded)
+    {
+        $why = '; the router autoloads the type to check it (is_a(), HandlerResolver.php:180, :260), so it is'
+            .' judged here by its name only';
+        if ($loaded['state'] === 'error') {
+            return 'has type '.$name.', whose file throws while loading here ('.$loaded['detail'].'), which would'
+                .' end a request with a 500 wherever it throws'.$why;
+        }
+        if ($loaded['state'] === 'needs') {
+            return 'has type '.$name.', which cannot be loaded here: it needs "'.$loaded['detail'].'", which this'
+                .' environment does not have (a MyAdmin core class seen from a plugin\'s own CI, say)'.$why
+                .', and whether it loads is left to an environment that has it';
+        }
+        return null;
+    }
+
+    /**
      * A type's name as PHP writes it (`ReflectionType::__toString()` is not on every 7.x).
      *
      * @param \ReflectionType $type
@@ -1572,17 +1643,27 @@ class TierB11RoutesWellFormed implements PluginInspector
     /**
      * Where a class is, without loading it: `found`, `missing` or `unknown`.
      *
-     * `found` when it is already declared or a registered Composer `ClassLoader` has a file for
-     * it; `missing` when one of them claims its namespace (a PSR-4 or PSR-0 prefix, never a
-     * fallback directory) and still has no file; `unknown` otherwise.
+     * `found` when it is already declared under exactly this spelling, or a registered Composer
+     * `ClassLoader` has a file for it; `missing` when one of them claims its namespace (a PSR-4
+     * or PSR-0 prefix, never a fallback directory) and still has no file; `miscased` the same,
+     * for a name declared here in another case (PHP matches declared names case-insensitively,
+     * so only an earlier load in this process makes it resolve; a production request that has
+     * not loaded it finds no file); `unknown` otherwise. A declared name in another case is
+     * judged by the file lookup alone, so the verdict does not depend on what loaded first.
      *
      * @param string $class without a leading backslash
      * @return string
      */
     private static function locateClass($class)
     {
+        $miscased = false;
         if (class_exists($class, false) || interface_exists($class, false) || trait_exists($class, false)) {
-            return 'found';
+            // declared names match case-insensitively, Composer's file lookup does not: a request that
+            // has not declared the class already finds it only under the spelling its file has
+            if ((new \ReflectionClass($class))->getName() === $class) {
+                return 'found';
+            }
+            $miscased = true;
         }
         $claimed = false;
         foreach (spl_autoload_functions() ?: [] as $autoloader) {
@@ -1599,6 +1680,9 @@ class TierB11RoutesWellFormed implements PluginInspector
                 }
             }
         }
-        return $claimed ? 'missing' : 'unknown';
+        if (!$claimed) {
+            return 'unknown';
+        }
+        return $miscased ? 'miscased' : 'missing';
     }
 }

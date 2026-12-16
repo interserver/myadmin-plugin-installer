@@ -321,7 +321,11 @@ plugin's environment does not have. A failure names the route (`path`, and `line
   namespace an autoloader here claims is a **failure**; anything else (core's `ApiController`,
   or `Psr\Http\Server\RequestHandlerInterface` itself when psr/http-server-handler is not
   installed, as in most plugins' CI) is a **notice**. A file that does not declare the class, or
-  does not compile, is a failure; anything else it throws while loading is a notice. What the
+  does not compile, is a failure; anything else it throws while loading is a notice. A handler
+  named in another case than its class is declared is judged by Composer's file lookup alone,
+  even when the class is already declared in the process (PHP matches declared names in any
+  case): with a claimed namespace and no file for that spelling it is a failure, since a request
+  that has not loaded the class answers 500, whatever B-11 happened to load first. What the
   file prints while loading is discarded. A declaration PHP refuses at compile time (a
   `handle()` that does not fit the interface, an abstract method left) cannot be caught: it ends
   the test process, as it would end every request to the route.
@@ -349,8 +353,11 @@ plugin's environment does not have. A failure names the route (`path`, and `line
   other class or function, wherever core would include that file twice in one request (any
   public route's parameter of that type, or two parameters of it elsewhere): a "Cannot declare"
   PHP fatal. A type that cannot load here because it extends a core class this environment
-  lacks is taken for a subtype of that class; one that cannot load for another reason is judged
-  by its name. B-11 itself autoloads each class (handler or parameter type) once per process, so
+  lacks is taken for a subtype of that class. A type whose file throws anything else while
+  loading here, or that needs a class no autoloader here claims, is judged by its name and
+  reported as a **notice** naming the parameter and the load error (one per parameter, and only
+  when nothing else blocks the build), as a handler class that throws while loading is: core
+  would answer 500 where the load throws, which may be this environment only. B-11 itself autoloads each class (handler or parameter type) once per process, so
   the `/admin` twin, a second route or the next check never re-includes a file here; a handler
   whose file declares something else is the "not declared by the file" failure. Not mirrored:
   an object default (`= new X()`) that is an identity source on a public route, which only

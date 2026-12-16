@@ -1389,8 +1389,10 @@ PHP
             'Union' => self::handlerClass('Union', 'public function __construct(\\Psr\\Log\\LoggerInterface|\\MyAdmin\\Security\\SecretBox|null $x = null) {}'),
             'ContainerSubtype' => 'abstract class ContainerSubtype implements \\Psr\\Container\\ContainerInterface {}',
             'Container' => self::handlerClass('Container', 'public function __construct(?ContainerSubtype $c = null) {}'),
+            // core compares the names case-insensitively (strcasecmp) before any is_a()
+            'LowerSecret' => self::handlerClass('LowerSecret', 'public function __construct(?\\myadmin\\security\\secretbox $s = null) {}'),
         ]);
-        foreach (['Session' => 'MyAdmin\\App\\Contracts\\SessionInterface', 'Defaulted' => 'MyAdmin\\tf', 'Union' => 'MyAdmin\\Security\\SecretBox', 'Container' => 'Psr\\Container\\ContainerInterface'] as $name => $source) {
+        foreach (['Session' => 'MyAdmin\\App\\Contracts\\SessionInterface', 'Defaulted' => 'MyAdmin\\tf', 'Union' => 'MyAdmin\\Security\\SecretBox', 'Container' => 'Psr\\Container\\ContainerInterface', 'LowerSecret' => 'MyAdmin\\Security\\SecretBox'] as $name => $source) {
             $failures = $this->failures($this->inspectHandlerRoute('public_api', $prefix.$name));
             $this->assertCount(1, $failures, $name.': '.$this->messages($failures));
             $this->assertStringContainsString('asks for '.$source.', an account identity, role or credential source', $failures[0]->message());
@@ -1497,7 +1499,8 @@ PHP
     /**
      * Core's is_a() check autoloads a parameter's type: a type whose file does not compile, or that
      * needs a parent missing from a namespace an autoloader here claims, throws out of make() on
-     * every type, default or not. A parent this environment merely lacks is not judged.
+     * every type, default or not. A parent this environment merely lacks is not judged: a notice
+     * ({@see testAParameterTypeThatThrowsOrNeedsAnUnclaimedClassIsANotice()}).
      */
     public function testAParameterTypeThatCannotLoadIsAFailure(): void
     {
@@ -1517,7 +1520,45 @@ PHP
             $absent = $this->failures($this->inspectHandlerRoute($type, $prefix.'AbsentType', $options));
             $this->assertCount(1, $absent, $type.': '.$this->messages($absent));
             $this->assertStringContainsString('parameter $n has type '.$prefix.'NeedsAbsent, which cannot be loaded: it needs "'.$prefix.'Absent"', $absent[0]->message());
-            $this->assertSame([], $this->inspectHandlerRoute($type, $prefix.'CoreType', $options));
+            $this->assertSame([], $this->failures($this->inspectHandlerRoute($type, $prefix.'CoreType', $options)));
+        }
+    }
+
+    /**
+     * What this environment cannot tell about a parameter type, as for the handler class itself:
+     * a type whose file throws something else while loading, or that needs a class no autoloader
+     * here claims, is judged by its name only, with one notice per parameter (core 500s where the
+     * load throws, which may be this environment only). A failure elsewhere in the constructor
+     * makes the notice moot, so it is not reported then.
+     */
+    public function testAParameterTypeThatThrowsOrNeedsAnUnclaimedClassIsANotice(): void
+    {
+        $prefix = $this->claimedClasses([
+            'Boom' => "throw new \\RuntimeException('boom at load');\nclass Boom {}",
+            'NeedsCore' => 'class NeedsCore extends \\K8cNobodyClaims\\Base {}',
+            'Throws' => self::handlerClass('Throws', 'public function __construct(?Boom $b = null) {}'),
+            'CoreType' => self::handlerClass('CoreType', 'public function __construct(?NeedsCore $n = null, ?NeedsCore $m = null) {}'),
+            'ThrowsBare' => self::handlerClass('ThrowsBare', 'public function __construct(Boom $b) {}'),
+        ]);
+
+        foreach (['public_api' => '[]', 'public' => "['public' => true]", 'client' => '[]', 'client_api' => '[]', 'admin_api' => '[]'] as $type => $options) {
+            $throws = $this->inspectHandlerRoute($type, $prefix.'Throws', $options);
+            $this->assertSame([], $this->failures($throws), $type.': '.$this->messages($throws));
+            $this->assertCount(1, $throws, $type.': '.$this->messages($throws));
+            $this->assertStringContainsString(
+                'native handler class "'.$prefix.'Throws" is judged here without one of its parameter types: constructor parameter $b has type '
+                    .$prefix.'Boom, whose file throws while loading here (RuntimeException: boom at load)',
+                $throws[0]->message()
+            );
+            $core = $this->inspectHandlerRoute($type, $prefix.'CoreType', $options);
+            $this->assertSame([], $this->failures($core), $type.': '.$this->messages($core));
+            $this->assertCount(2, $core, $type.': one notice per parameter: '.$this->messages($core));
+            $this->assertStringContainsString('constructor parameter $n has type '.$prefix.'NeedsCore, which cannot be loaded here: it needs "K8cNobodyClaims\\Base"', $core[0]->message());
+            $this->assertStringContainsString('constructor parameter $m has type '.$prefix.'NeedsCore', $core[1]->message());
+            $bare = $this->inspectHandlerRoute($type, $prefix.'ThrowsBare', $options);
+            $this->assertCount(1, $bare, $type.': '.$this->messages($bare));
+            $this->assertTrue($bare[0]->isFailure());
+            $this->assertStringContainsString('parameter $b has type '.$prefix.'Boom and no default', $bare[0]->message());
         }
     }
 
@@ -1574,7 +1615,8 @@ PHP
     /**
      * A parameter type that cannot load in a plugin's CI because it extends a core identity class
      * (here MyAdmin\Accounts, not installed) is a subtype of it all the same: refused on a public
-     * type; elsewhere it only needs its default.
+     * type. Elsewhere it only needs its default, and since it cannot load here a notice says the
+     * type was judged by its name only.
      */
     public function testAParameterTypeThatNeedsAMissingIdentitySourceIsTakenForItsSubtype(): void
     {
@@ -1587,7 +1629,10 @@ PHP
         $failures = $this->failures($this->inspectHandlerRoute('public_api', $prefix.'Handler'));
         $this->assertCount(1, $failures, $this->messages($failures));
         $this->assertStringContainsString('parameter $accounts asks for MyAdmin\\Accounts, an account identity', $failures[0]->message());
-        $this->assertSame([], $this->inspectHandlerRoute('client_api', $prefix.'Handler'));
+        $findings = $this->inspectHandlerRoute('client_api', $prefix.'Handler');
+        $this->assertSame([], $this->failures($findings), $this->messages($findings));
+        $this->assertCount(1, $this->notices($findings), $this->messages($findings));
+        $this->assertStringContainsString('it needs "MyAdmin\\Accounts", which this environment does not have', $findings[0]->message());
     }
 
     /**
@@ -1670,6 +1715,45 @@ PHP
         $this->assertCount(1, $notices);
         $this->assertStringContainsString('it needs "K8cNobodyClaims\\Http\\Api\\ApiController", which this environment does not have', $notices[0]->message());
         $this->assertFalse(class_exists($prefix.'Child', false));
+    }
+
+    /**
+     * PHP matches a declared class name in any case, Composer's file lookup does not. A handler
+     * named in another case than its file declares is judged by the file lookup alone, so its
+     * verdict does not depend on whether the right spelling was loaded first in this process: a
+     * production request to that route alone finds no file and answers 500.
+     */
+    public function testAHandlerNamedInAnotherCaseIsAFailureWhateverLoadedFirst(): void
+    {
+        $prefix = $this->claimedClasses(['Report' => self::handlerClass('Report')]);
+        $right = str_replace('\\', '\\\\', $prefix.'Report');
+        $wrong = str_replace('\\', '\\\\', $prefix.'report');
+
+        foreach (['right first' => [$right, $wrong], 'wrong first' => [$wrong, $right]] as $order => $classes) {
+            $plugin = $this->makePlugin(
+                "        \$loader->add_handler('client_api', '/k8c_".($order === 'right first' ? 'a' : 'b')."_one', '{$classes[0]}', ['GET']);\n"
+                ."        \$loader->add_handler('client_api', '/k8c_".($order === 'right first' ? 'a' : 'b')."_two', '{$classes[1]}', ['GET']);"
+            );
+            $findings = $this->inspect($plugin);
+            $failures = $this->failures($findings);
+            $this->assertCount(1, $failures, $order.': '.$this->messages($findings));
+            $this->assertCount(1, $findings, $order.': '.$this->messages($findings));
+            $this->assertSame($prefix.'report', $failures[0]->context()['handler'], $order);
+        }
+        // declared by now: the wrong spelling is named as such
+        $failures = $this->failures($this->inspectHandlerRoute('client', $prefix.'report'));
+        $this->assertCount(1, $failures, $this->messages($failures));
+        $this->assertStringContainsString(
+            'native handler class "'.$prefix.'report" is declared here as "'.$prefix.'Report", in a different case',
+            $failures[0]->message()
+        );
+        $this->assertSame([], $this->inspectHandlerRoute('client', $prefix.'Report'));
+        // judged by the file lookup alone: a spelling whose namespace no autoloader here claims is the
+        // usual "cannot be looked up here" notice, as if the class were not declared at all
+        $unclaimed = $this->inspectHandlerRoute('client_api', strtolower($prefix).'Report');
+        $this->assertSame([], $this->failures($unclaimed), $this->messages($unclaimed));
+        $this->assertCount(1, $unclaimed, $this->messages($unclaimed));
+        $this->assertStringContainsString('cannot be looked up here: no Composer autoloader in this environment claims its namespace', $unclaimed[0]->message());
     }
 
     public function testAFileThatDoesNotDeclareTheClassIsAFailure(): void
