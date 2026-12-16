@@ -116,12 +116,13 @@ use ReflectionMethod;
  *     `['public' => true]` option, `HandlerResolver::allowsType()`); the class is missing
  *     although a Composer autoloader in this environment claims its namespace (or the file
  *     that autoloader maps it to does not declare it, or does not compile); the class does not
- *     implement `Psr\Http\Server\RequestHandlerInterface`; a public route's class cannot be
- *     built without arguments; the registration gives a source file (a native handler is
- *     autoloaded, never loaded as a requirement); and the route options are malformed
- *     ({@see checkOptions()}). What this environment cannot answer (no autoloader claims the
- *     namespace, the class needs a core class or the PSR interface to load, a non-public
- *     route's class needs MyAdmin's container) is a NOTICE, never a failure.
+ *     implement `Psr\Http\Server\RequestHandlerInterface`; the class cannot be built by
+ *     `HandlerResolver::make()` from what MyAdmin's container binds (on every route type); and
+ *     the route options are malformed ({@see checkOptions()}). A registration that also gives a
+ *     source file is a NOTICE: MyAdmin ignores the file (a native handler is autoloaded, never
+ *     loaded as a requirement) and serves the route. What this environment cannot answer (no
+ *     autoloader claims the namespace, the class needs a core class or the PSR interface to
+ *     load) is a NOTICE, never a failure.
  *  7. **no registration is refused or throws** (core plan_psr.md K8.2) — the Loader refuses a
  *     call with more arguments than the method declares (`ArgumentCountError`, so a route
  *     option is never dropped silently), and `add_handler()` is typed. A refused or throwing
@@ -155,16 +156,23 @@ use ReflectionMethod;
  *    process, as it would end every request to the route in production;
  *  - `implementsInterface(RequestHandlerInterface)`, as `make()` does (HandlerResolver.php:124).
  *    A class that loads while that interface is not installed cannot implement it;
- *  - instantiable, and every constructor parameter one `make()` can fill without the
- *    container: a default, or a class type (left to the container, so not judged here). An
- *    untyped, builtin, union or intersection parameter without a default, or one typed
- *    `MyAdmin\App\Contracts\DatabaseInterface` (refused even with a default), cannot be
- *    filled (HandlerResolver.php:251-280). For a public route ({@see PUBLIC_TYPES}) that is a
- *    FAILURE: `make()` never takes a public handler from the container (:109-113). For any
- *    other route it is a NOTICE: MyAdmin's container may define the class (:109-118), which
- *    is how a handler with dependencies is meant to be built, and this environment cannot see
- *    that definition. The identity and credential rules for public handlers' parameters
- *    (`IDENTITY_SOURCES`, `CREDENTIAL_SOURCES`) are core classes and stay core's.
+ *  - instantiable, and every constructor parameter one `make()` can fill: a class type the
+ *    production container binds ({@see CONTAINER_IDS}: autowiring is off and no plugin can add
+ *    a definition, so that list is closed), or a default. Anything else without a default, or a
+ *    parameter typed `MyAdmin\App\Contracts\DatabaseInterface` or a subtype of it (refused even
+ *    with a default), cannot be filled (HandlerResolver.php:251-280); on a public route
+ *    ({@see PUBLIC_TYPES}) neither can any member of a type that is or extends an identity or
+ *    credential source ({@see PUBLIC_REFUSED_TYPES}, K5.5 rule (c)), default or not, nor a
+ *    binding whose value is one ({@see PUBLIC_REFUSED_BOUND_IDS}). Each is a FAILURE on every
+ *    type: the container defines no plugin class, so `make()` builds every plugin handler
+ *    itself (:109-136). Core's subtype checks autoload each parameter type (`is_a()`, :180,
+ *    :260), once per check, so a type whose file does not compile, or that needs a parent
+ *    missing from a claimed namespace, or whose file declares something else and would be
+ *    included twice in one request, is a FAILURE too ({@see typeLoadBlocker()}). Here a
+ *    parameter type is autoloaded once per process, as the handler is; one that cannot load
+ *    for another reason is judged by name, or as a subtype of the core class it needs. Not
+ *    mirrored, as it needs the handler's code run: an object default (`= new X()`, PHP 8.1)
+ *    that is an identity source on a public route (:271-276).
  *
  * ---------------------------------------------------------------------------------
  * THE HANDLER RUNS UNDER A BUFFER, AND THIS INSPECTOR REPORTS WHAT IT PRINTS (R-8)
@@ -287,6 +295,80 @@ class TierB11RoutesWellFormed implements PluginInspector
      * @var string
      */
     const DATABASE_INTERFACE = 'MyAdmin\\App\\Contracts\\DatabaseInterface';
+
+    /**
+     * Every class id MyAdmin's production container answers `has()` for: the ones
+     * `MyAdmin\App\ContainerFactory::build()` and `::registerHttp()` set (core
+     * include/App/ContainerFactory.php:49-77, :90-127; `RequestContextInterface` at :77 is set
+     * whenever `$tf` has a request context, which `tf`'s constructor always gives it), and the four
+     * PHP-DI registers for itself (php-di/php-di src/Container.php:112-117). Autowiring is off
+     * (ContainerFactory.php:45) and no plugin can add a definition, so a constructor parameter
+     * whose class type is not one of these, and that has no default, is never filled
+     * (`HandlerResolver::argument()`, HandlerResolver.php:258-279). Compared by exact name, as
+     * PHP-DI's `has()` compares them (an array key).
+     *
+     * @var array<int,string>
+     */
+    const CONTAINER_IDS = [
+        'MyAdmin\\tf',
+        'MyAdmin\\App\\Output',
+        'MyAdmin\\App\\Contracts\\DatabaseInterface',
+        'MyAdmin\\App\\Contracts\\SessionInterface',
+        'MyAdmin\\App\\Contracts\\AccountsInterface',
+        'Symfony\\Component\\EventDispatcher\\EventDispatcherInterface',
+        'MyAdmin\\Variables',
+        'Detain\\RateLimit\\Adapter',
+        'MyAdmin\\Security\\PasswordHasher',
+        'MyAdmin\\Security\\SecretBox',
+        'MyAdmin\\Security\\ServiceSecrets',
+        'MyAdmin\\App\\Contracts\\RequestContextInterface',
+        'Psr\\Http\\Message\\ResponseFactoryInterface',
+        'Psr\\Http\\Message\\ServerRequestFactoryInterface',
+        'Psr\\Http\\Message\\StreamFactoryInterface',
+        'Psr\\Http\\Message\\UploadedFileFactoryInterface',
+        'Psr\\Http\\Message\\UriFactoryInterface',
+        'Psr\\Log\\LoggerInterface',
+        'Psr\\EventDispatcher\\EventDispatcherInterface',
+        'MyAdmin\\Http\\Kernel\\Kernel',
+        'DI\\Container',
+        'Psr\\Container\\ContainerInterface',
+        'DI\\FactoryInterface',
+        'Invoker\\InvokerInterface',
+    ];
+
+    /**
+     * The types a public route's handler may not ask for, default or not:
+     * `HandlerResolver::IDENTITY_SOURCES` and `::CREDENTIAL_SOURCES` (HandlerResolver.php:155-175,
+     * K5.5 rule (c)), judged on every named member of the declared type, by name or as a subtype.
+     *
+     * @var array<int,string>
+     */
+    const PUBLIC_REFUSED_TYPES = [
+        'MyAdmin\\tf',
+        'MyAdmin\\Accounts',
+        'MyAdmin\\App\\Contracts\\AccountsInterface',
+        'MyAdmin\\App\\Contracts\\SessionInterface',
+        'MyAdmin\\App\\Contracts\\RequestContextInterface',
+        'MyAdmin\\Http\\Kernel\\Kernel',
+        'Psr\\Container\\ContainerInterface',
+        'DI\\Container',
+        'DI\\FactoryInterface',
+        'MyAdmin\\Security\\PasswordHasher',
+        'MyAdmin\\Security\\SecretBox',
+        'MyAdmin\\Security\\ServiceSecrets',
+    ];
+
+    /**
+     * {@see CONTAINER_IDS} whose production value is an identity source although the id is not
+     * one: PHP-DI binds `Invoker\InvokerInterface` to the container itself (php-di/php-di
+     * src/Container.php:116). `HandlerResolver::argument()` judges a public handler's resolved
+     * value too (HandlerResolver.php:263-267, :229-236), so a public route's handler asking for
+     * one of these (by exact name, the container's lookup) is refused. Every other binding hands
+     * out no identity or credential (core's ContainerFactory audit, HandlerResolver.php:150-153).
+     *
+     * @var array<int,string>
+     */
+    const PUBLIC_REFUSED_BOUND_IDS = ['Invoker\\InvokerInterface'];
 
     /**
      * A plain PHP function name: what the `legacy` option names, and the string shape of a
@@ -920,7 +1002,8 @@ class TierB11RoutesWellFormed implements PluginInspector
     /**
      * A native handler is autoloaded: a registration that also gives a source file (only
      * `add_route_requirement()` can) registers that file as a function requirement keyed by
-     * the class name, which nothing loads for a native route.
+     * the class name, which nothing calls, so MyAdmin never loads the file. The route is served
+     * as if no source were given, so this is a NOTICE: the source is ignored, not broken.
      *
      * The Loader's own test (`$source != ''`, `Loader::add_route_requirement()`) decides
      * whether a requirement is registered, so the same test decides here.
@@ -935,14 +1018,15 @@ class TierB11RoutesWellFormed implements PluginInspector
             return [];
         }
         $source = $registration['source'];
-        return [Finding::failure(
+        return [Finding::notice(
             $this->id(),
             'native handler route also gives the source file '
                 .(is_string($source) ? '"'.$source.'"' : gettype($source))
-                .', which the Loader registers as a function requirement named after the class; MyAdmin autoloads a'
-                .' native handler and never loads a requirement for it, so the file is dead weight or a second way'
-                .' to declare the class. Register the route with add_handler() (or add_route_requirement() with an'
-                .' empty source)',
+                .', which MyAdmin ignores: it autoloads a native handler class and never loads that file (the'
+                .' Loader only registers it as a function requirement named after the class, which nothing'
+                .' calls). The route is served without it; drop the source (register the route with'
+                .' add_handler(), or add_route_requirement() with an empty source), and declare the class where'
+                .' its Composer autoloader finds it',
             $context
         )];
     }
@@ -982,7 +1066,7 @@ class TierB11RoutesWellFormed implements PluginInspector
         $problems = [];
         foreach (array_keys($options) as $key) {
             if (!in_array($key, self::ROUTE_OPTIONS, true)) {
-                $problems[] = 'option '.(is_string($key) ? '"'.$key.'"' : '#'.$key).' is not one MyAdmin reads ('
+                $problems[] = (is_string($key) ? '"'.$key.'"' : '#'.$key).' is not one MyAdmin reads ('
                     .implode(', ', self::ROUTE_OPTIONS).'), so it is ignored: a misspelt "middleware" would serve'
                     .' the route without its gate';
             }
@@ -1006,8 +1090,8 @@ class TierB11RoutesWellFormed implements PluginInspector
                     .$malformed.'; MyAdmin refuses the route (MiddlewareGroups::routeMiddleware()) and it answers 500';
             }
             if (is_string($type) && !in_array($type, self::ROUTE_OPTIONS_TYPES, true)) {
-                $problems[] = 'a "'.$type.'" route may not carry "middleware": its middleware group does not run the'
-                    .' list, so MyAdmin refuses the route (RouteTypeMiddleware) and it answers 500 (allowed on '
+                $problems[] = '"middleware" is not allowed on a "'.$type.'" route: its middleware group does not run'
+                    .' the list, so MyAdmin refuses the route (RouteTypeMiddleware) and it answers 500 (allowed on '
                     .implode(', ', self::ROUTE_OPTIONS_TYPES).')';
             }
         }
@@ -1152,24 +1236,18 @@ class TierB11RoutesWellFormed implements PluginInspector
                 $context
             )];
         }
-        $blocker = self::constructionBlocker($reflection);
+        $public = is_string($type) && in_array($type, self::PUBLIC_TYPES, true);
+        $blocker = self::constructionBlocker($reflection, $public);
         if ($blocker === null) {
             return [];
         }
-        if (is_string($type) && in_array($type, self::PUBLIC_TYPES, true)) {
-            return [Finding::failure(
-                $this->id(),
-                'native handler class "'.$class.'" cannot be built: '.$blocker.'; the router builds a "'.$type.'"'
-                    .' route\'s handler itself, never from the container (HandlerResolver::make()), so the route'
-                    .' answers 500',
-                $context
-            )];
-        }
-        return [Finding::notice(
+        return [Finding::failure(
             $this->id(),
-            'native handler class "'.$class.'" cannot be built without MyAdmin\'s container: '.$blocker.'; the router'
-                .' takes it from the container when MyAdmin\'s ContainerFactory defines it, which cannot be seen from'
-                .' here, and otherwise answers 500',
+            'native handler class "'.$class.'" cannot be built: '.$blocker.'; '
+                .($public
+                    ? 'the router builds a "'.$type.'" route\'s handler itself, never from the container'
+                    : 'MyAdmin\'s container defines no plugin class (autowiring is off), so the router builds it itself')
+                .' (HandlerResolver::make()), and the route answers 500',
             $context
         )];
     }
@@ -1178,52 +1256,141 @@ class TierB11RoutesWellFormed implements PluginInspector
      * Declares a located class (autoloading it, under a buffer) and reports how that went.
      *
      * `loaded` (a class, interface or trait of that name now exists), `undeclared` (the autoload
-     * ran clean and declared nothing of that name), `broken` (a `ParseError`), `needs` (a parent,
-     * interface or trait is not found; `detail` is its name) or `error` (anything else thrown;
-     * `detail` names it). Bytes the file prints are discarded: B-11 reports only what the
-     * requirements handler prints.
+     * ran clean and declared nothing of that name; `redeclares` is true when the file it included
+     * declared some other class, interface, trait or function, so including it again is a fatal),
+     * `broken` (a `ParseError`), `needs` (a parent, interface or trait is not found; `detail` is its
+     * name) or `error` (anything else thrown; `detail` names it). Bytes the file prints are
+     * discarded: B-11 reports only what the requirements handler prints.
      *
      * @param string $class without a leading backslash
-     * @return array{state:string,detail:string}
+     * @return array{state:string,detail:string,redeclares:bool}
      */
     private static function loadClass($class)
+    {
+        // Composer includes a class file with `include`, so a second autoload of a file that did not
+        // declare the class (the /admin twin, or a second route) would re-declare whatever it did
+        // declare: an uncatchable fatal. Each class is loaded once per process.
+        static $results = [];
+        $key = strtolower($class);
+        if (!isset($results[$key])) {
+            $results[$key] = self::loadClassOnce($class);
+        }
+        return $results[$key];
+    }
+
+    /**
+     * @param string $class without a leading backslash
+     * @return array{state:string,detail:string,redeclares:bool}
+     */
+    private static function loadClassOnce($class)
     {
         $declared = function () use ($class) {
             return class_exists($class, false) || interface_exists($class, false) || trait_exists($class, false);
         };
         if ($declared()) {
-            return ['state' => 'loaded', 'detail' => ''];
+            return ['state' => 'loaded', 'detail' => '', 'redeclares' => false];
         }
+        $before = self::declaredNames();
         $run = TierB15NoOutput::capture(function () use ($class) {
             class_exists($class);
         });
         $error = $run['error'];
         if ($error === null) {
-            return ['state' => $declared() ? 'loaded' : 'undeclared', 'detail' => ''];
+            return $declared()
+                ? ['state' => 'loaded', 'detail' => '', 'redeclares' => false]
+                : ['state' => 'undeclared', 'detail' => '', 'redeclares' => self::declaredFrom(self::classFile($class), $before)];
         }
         if ($error instanceof \ParseError) {
-            return ['state' => 'broken', 'detail' => 'ParseError: '.$error->getMessage()];
+            return ['state' => 'broken', 'detail' => 'ParseError: '.$error->getMessage(), 'redeclares' => false];
         }
         // PHP 8 quotes the name with "", PHP 7.4 with ''
         if ($error instanceof \Error
             && preg_match('/^(?:Class|Interface|Trait|Enum) (["\'])\\\\?([^"\']+)\1 not found$/', $error->getMessage(), $m) === 1
         ) {
-            return ['state' => 'needs', 'detail' => $m[2]];
+            return ['state' => 'needs', 'detail' => $m[2], 'redeclares' => false];
         }
-        return ['state' => 'error', 'detail' => get_class($error).': '.$error->getMessage()];
+        return ['state' => 'error', 'detail' => get_class($error).': '.$error->getMessage(), 'redeclares' => false];
     }
 
     /**
-     * Why `HandlerResolver::make()` cannot build the class without its container, or null.
+     * Every declared class, interface and trait, and every user function, by kind.
      *
-     * Mirrors make()'s rules (core include/Http/Kernel/HandlerResolver.php:127-129, :251-280)
-     * minus the container: a class-typed parameter is the container's to fill, so it is not
-     * judged; a default fills any other.
+     * @return array<string,array<int,string>>
+     */
+    private static function declaredNames()
+    {
+        $functions = get_defined_functions();
+        return [
+            'class' => array_merge(get_declared_classes(), get_declared_interfaces(), get_declared_traits()),
+            'function' => isset($functions['user']) ? $functions['user'] : [],
+        ];
+    }
+
+    /**
+     * Whether $file declared a class, interface, trait or function since $before was taken.
+     *
+     * @param string|false                     $file
+     * @param array<string,array<int,string>>  $before
+     * @return bool
+     */
+    private static function declaredFrom($file, array $before)
+    {
+        if (!is_string($file) || ($file = realpath($file)) === false) {
+            return false;
+        }
+        $after = self::declaredNames();
+        foreach (array_diff($after['class'], $before['class']) as $name) {
+            if (realpath((string)(new \ReflectionClass($name))->getFileName()) === $file) {
+                return true;
+            }
+        }
+        foreach (array_diff($after['function'], $before['function']) as $name) {
+            if (realpath((string)(new \ReflectionFunction($name))->getFileName()) === $file) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The file a registered Composer `ClassLoader` maps a class to, or false.
+     *
+     * @param string $class
+     * @return string|false
+     */
+    private static function classFile($class)
+    {
+        foreach (spl_autoload_functions() ?: [] as $autoloader) {
+            if (is_array($autoloader) && isset($autoloader[0]) && $autoloader[0] instanceof \Composer\Autoload\ClassLoader) {
+                $file = $autoloader[0]->findFile($class);
+                if ($file !== false) {
+                    return $file;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Why `HandlerResolver::make()` cannot build the class, or null.
+     *
+     * Mirrors make()'s rules (core include/Http/Kernel/HandlerResolver.php:127-136) and
+     * argument()'s, in its order (:251-280): on a public type, a declared type with a member that
+     * is or extends an identity or credential source is refused, default or not (:255-257); a
+     * `DatabaseInterface` type or subtype is refused, default or not (:258-262); a class type the
+     * container binds is filled from it (:263-269; on a public type the value is judged too,
+     * {@see PUBLIC_REFUSED_BOUND_IDS}); anything else needs a default (:271-279). The container
+     * defines no plugin class, so make() never takes the handler itself from it (:109-119).
+     *
+     * Each of those subtype checks is an `is_a($type, $target, true)` in core, which autoloads the
+     * type (:180, :260): what that autoload does in production is a blocker too
+     * ({@see typeLoadBlocker()}). `$autoloads` counts them per type, as one request would.
      *
      * @param \ReflectionClass $reflection
+     * @param bool             $public the route type is one of {@see PUBLIC_TYPES}
      * @return string|null
      */
-    private static function constructionBlocker(\ReflectionClass $reflection)
+    private static function constructionBlocker(\ReflectionClass $reflection, $public)
     {
         if (!$reflection->isInstantiable()) {
             return 'it is not instantiable (abstract, an interface or trait, or a non-public constructor)';
@@ -1232,22 +1399,158 @@ class TierB11RoutesWellFormed implements PluginInspector
         if ($constructor === null) {
             return null;
         }
+        $autoloads = [];
         foreach ($constructor->getParameters() as $parameter) {
             $type = $parameter->getType();
             $name = '$'.$parameter->getName();
+            if ($public) {
+                foreach (self::namedTypes($type) as $named) {
+                    if ($named->isBuiltin()) {
+                        continue;
+                    }
+                    $refused = self::isA($named->getName(), self::PUBLIC_REFUSED_TYPES, $autoloads, $blocker);
+                    if ($blocker !== null) {
+                        return 'constructor parameter '.$name.' '.$blocker;
+                    }
+                    if ($refused !== null) {
+                        return 'constructor parameter '.$name.' asks for '.$refused.', an account identity, role or'
+                            .' credential source, which a public route\'s handler may not have (K5.5 rule (c))';
+                    }
+                }
+            }
             if ($type instanceof \ReflectionNamedType && !$type->isBuiltin()) {
-                if (strcasecmp(ltrim($type->getName(), '\\'), self::DATABASE_INTERFACE) === 0) {
+                $refused = self::isA($type->getName(), [self::DATABASE_INTERFACE], $autoloads, $blocker);
+                if ($blocker !== null) {
+                    return 'constructor parameter '.$name.' '.$blocker;
+                }
+                if ($refused !== null) {
                     return 'constructor parameter '.$name.' asks for '.self::DATABASE_INTERFACE.', which the router'
                         .' always refuses (production does not provide it; use get_module_db() or App::db() with'
                         .' NativeDb inside handle())';
                 }
-                continue;
+                if (in_array($type->getName(), self::CONTAINER_IDS, true)) {
+                    if ($public && in_array($type->getName(), self::PUBLIC_REFUSED_BOUND_IDS, true)) {
+                        return 'constructor parameter '.$name.' asks for '.$type->getName().', which MyAdmin\'s container'
+                            .' answers with the container itself, an account identity source a public route\'s handler'
+                            .' may not have (K5.5 rule (c))';
+                    }
+                    continue;
+                }
             }
             if ($parameter->isDefaultValueAvailable()) {
                 continue;
             }
             return 'constructor parameter '.$name.' '.($type === null ? 'is untyped' : 'has type '.self::typeName($type))
-                .' and no default, so nothing but a container definition can fill it';
+                .' and no default, and MyAdmin\'s container does not provide it';
+        }
+        return null;
+    }
+
+    /**
+     * Every named member of a declared type (union, intersection and DNF members included), as
+     * `HandlerResolver::namedTypes()` walks it.
+     *
+     * @param \ReflectionType|null $type
+     * @return array<int,\ReflectionNamedType>
+     */
+    private static function namedTypes($type)
+    {
+        if ($type instanceof \ReflectionNamedType) {
+            return [$type];
+        }
+        $named = [];
+        if ($type !== null && method_exists($type, 'getTypes')) {
+            foreach ($type->getTypes() as $member) {
+                $named = array_merge($named, self::namedTypes($member));
+            }
+        }
+        return $named;
+    }
+
+    /**
+     * The first of $targets that $name is (case-insensitively) or extends/implements, or null,
+     * as core's `is_a($name, $target, true)` answers it.
+     *
+     * The type is autoloaded once per process ({@see loadClass()}), never by `is_a()` itself: a
+     * file that declares another class would be included again for the next target, a fatal
+     * here. What core's own autoloads of it would do is {@see typeLoadBlocker()}'s to say: when
+     * it returns a reason, $blocker is set and null is returned. A type that cannot load here
+     * because it extends or implements one of $targets that this environment lacks (a core
+     * class, from a plugin's own CI) is taken for a subtype of it; one that cannot load for any
+     * other reason is judged by its name only.
+     *
+     * @param string             $name
+     * @param array<int,string>  $targets
+     * @param array<string,int>  $autoloads core's autoloads of each type so far in this make()
+     * @param string|null        $blocker   set to why make() cannot get past this check, or null
+     * @return string|null
+     */
+    private static function isA($name, array $targets, array &$autoloads, &$blocker)
+    {
+        $blocker = null;
+        $name = ltrim($name, '\\');
+        foreach ($targets as $target) {
+            if (strcasecmp($name, $target) === 0) {
+                return $target;
+            }
+        }
+        $loaded = self::loadClass($name);
+        foreach ($targets as $target) {
+            if ($loaded['state'] === 'needs' && strcasecmp($loaded['detail'], $target) === 0) {
+                return $target;
+            }
+        }
+        $blocker = self::typeLoadBlocker($name, $loaded, count($targets), $autoloads);
+        if ($blocker !== null) {
+            return null;
+        }
+        foreach ($targets as $target) {
+            // $name is declared now, so is_a() autoloads nothing ($target is never autoloaded)
+            if ($loaded['state'] === 'loaded' && is_a($name, $target, true)) {
+                return $target;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Why core's `is_a($type, $target, true)` checks, $checks of them more for this type in one
+     * `make()`, would end the request rather than answer, or null.
+     *
+     * Each check autoloads the type while it is not declared, by Composer's `include`:
+     *  - a file that does not compile throws its `ParseError` out of make() (a 500);
+     *  - a parent, interface or trait missing from a namespace an autoloader here claims throws
+     *    its `Error` the same way (one this environment merely lacks is not judged);
+     *  - a file that does not declare the type but declares something else is included again by
+     *    the second check, a "Cannot declare" fatal: on a public type every class-typed parameter
+     *    is checked against each identity and credential source, so one is enough; elsewhere it
+     *    takes two parameters of that type.
+     *
+     * @param string                                         $name
+     * @param array{state:string,detail:string,redeclares:bool} $loaded
+     * @param int                                            $checks
+     * @param array<string,int>                              $autoloads
+     * @return string|null
+     */
+    private static function typeLoadBlocker($name, array $loaded, $checks, array &$autoloads)
+    {
+        $why = ', which the router autoloads to check it (is_a(), HandlerResolver.php:180, :260)';
+        if ($loaded['state'] === 'broken') {
+            return 'has type '.$name.', whose file does not compile ('.$loaded['detail'].')'.$why;
+        }
+        if ($loaded['state'] === 'needs' && self::locateClass($loaded['detail']) === 'missing') {
+            return 'has type '.$name.', which cannot be loaded: it needs "'.$loaded['detail'].'", which is missing'
+                .' from a namespace a Composer autoloader here claims'.$why;
+        }
+        if ($loaded['state'] === 'undeclared' && $loaded['redeclares']) {
+            $key = strtolower($name);
+            $autoloads[$key] = (isset($autoloads[$key]) ? $autoloads[$key] : 0) + $checks;
+            if ($autoloads[$key] >= 2) {
+                return 'has type '.$name.', which the file a Composer autoloader here maps it to does not declare,'
+                    .' though it declares something else; the router autoloads the type once per check (is_a(),'
+                    .' HandlerResolver.php:180, :260), so it includes that file a second time, a PHP fatal'
+                    .' ("Cannot declare")';
+            }
         }
         return null;
     }

@@ -310,8 +310,8 @@ class** when the route's handler is a class-name string (a string with a backsla
 
 v2.8.0 located a native handler class and stopped there (§2.11: "what B-11 cannot see without
 loading the class is left to core"). B-11 now loads it and checks what core's
-`HandlerResolver::make()` checks before it needs its container (core `plan_psr.md` K8.3a). It
-still never builds or runs the handler: that needs a PSR-7 request and core's kernel, which a
+`HandlerResolver::make()` checks, against the ids MyAdmin's container binds (core
+`plan_psr.md` K8.3a). It still never builds or runs the handler: that needs a PSR-7 request and core's kernel, which a
 plugin's environment does not have. A failure names the route (`path`, and `line` in
 `source-scan` mode); for `client`/`client_ajax` the `/admin` twin is judged the same way.
 
@@ -327,17 +327,39 @@ plugin's environment does not have. A failure names the route (`path`, and `line
   the test process, as it would end every request to the route.
 - **A request handler.** The class must implement `Psr\Http\Server\RequestHandlerInterface`
   (failure otherwise; a class that loads while the interface is not installed cannot).
-- **Buildable.** Instantiable, and every constructor parameter one `make()` fills without its
-  container: a default, or a class type (the container's, not judged here). An untyped,
-  builtin, union or intersection parameter without a default, or one typed
-  `MyAdmin\App\Contracts\DatabaseInterface` (refused even with a default), is a **failure** on a
-  public type (`public`, `public_file`, `public_api`: `make()` never takes a public handler from
-  the container) and a **notice** on any other (MyAdmin's `ContainerFactory` may define the class,
-  which no plugin environment can see). Core's identity and credential rules for public handlers
-  stay core's.
-- **No source file.** A native route given a source file through `add_route_requirement()` is a
-  failure: the Loader would register the file as a requirement named after the class, which
-  nothing loads (`add_handler()` never passes one). `TierB11RecordingLoader` now records each
+- **Buildable.** Instantiable, and every constructor parameter one `make()` fills: a class type
+  MyAdmin's production container binds (`CONTAINER_IDS`, mirrored from `ContainerFactory` plus
+  PHP-DI's own four ids, by exact name as PHP-DI looks them up; autowiring is off and no plugin
+  can add a definition), or a default. Anything else without a default (an untyped, builtin,
+  union or intersection parameter, or a class the container does not bind, the plugin's own
+  service class included), a `MyAdmin\App\Contracts\DatabaseInterface` parameter or a subtype
+  of it (refused even with a default), and on a public type (`public`, `public_file`,
+  `public_api`) any type member that is or extends an identity or credential source
+  (`PUBLIC_REFUSED_TYPES`, core's `IDENTITY_SOURCES` + `CREDENTIAL_SOURCES`, default or not) or
+  a binding whose value is the container (`PUBLIC_REFUSED_BOUND_IDS`: `Invoker\InvokerInterface`)
+  is a **failure** on every route type: the container defines no plugin class, so `make()`
+  builds every plugin handler itself and the route answers 500. If core ever lets a plugin add
+  container definitions, a class so defined would go back to a notice.
+- **Parameter types load.** Core's subtype checks are `is_a($type, $target, true)`, which
+  autoload a parameter's type, once per check: one check per identity or credential source for
+  every class member of a public route's parameter, one `DatabaseInterface` check for every
+  class-typed parameter on any route. So these are failures too: a type whose file does not
+  compile, or that needs a parent missing from a namespace an autoloader here claims (each
+  throws out of `make()`); and a type whose mapped file does not declare it but declares some
+  other class or function, wherever core would include that file twice in one request (any
+  public route's parameter of that type, or two parameters of it elsewhere): a "Cannot declare"
+  PHP fatal. A type that cannot load here because it extends a core class this environment
+  lacks is taken for a subtype of that class; one that cannot load for another reason is judged
+  by its name. B-11 itself autoloads each class (handler or parameter type) once per process, so
+  the `/admin` twin, a second route or the next check never re-includes a file here; a handler
+  whose file declares something else is the "not declared by the file" failure. Not mirrored:
+  an object default (`= new X()`) that is an identity source on a public route, which only
+  running the constructor's defaults would show.
+- **Source file ignored.** A native route given a source file through `add_route_requirement()`
+  is a **notice**: MyAdmin autoloads the class and never loads the file (the Loader only
+  registers it as a requirement named after the class, which nothing calls), so the route is
+  served and the notice tells the author to drop the source. `add_handler()` never passes one,
+  and a `null` or empty source is none. `TierB11RecordingLoader` now records each
   registration's `source`.
 - **Options in MyAdmin's shapes.** Keys only `legacy`, `fallback`, `middleware`, `public` (any
   other is ignored by core, so a misspelt `middleware` would drop the gate); `legacy` a plain
@@ -346,12 +368,15 @@ plugin's environment does not have. A failure names the route (`path`, and `line
   `[Class => scalar]` map and only on `client`, `admin`, `client_api`, `admin_api`,
   `client_ajax` (core refuses it elsewhere); `public` a bool. `null` (and `[]` for `middleware`)
   means "none" and is accepted. Whether a `middleware` class has a factory in core's registry is
-  core's to judge. Each malformed option is one failure.
-- **Mirrored lists.** `NATIVE_TYPES`, `OPT_IN_PUBLIC_TYPES`, `PUBLIC_TYPES` and
-  `ROUTE_OPTIONS_TYPES` copy core (each constant names its core line); the installer's suite
-  pins them and, with a core checkout beside the package or named by `MYADMIN_CORE_DIR`, compares
-  them and the option patterns with core's source. A core change to them needs an installer
-  release first.
+  core's to judge. Each malformed option is one failure, worded `route option "<key>" ...`.
+- **Mirrored lists.** `NATIVE_TYPES`, `OPT_IN_PUBLIC_TYPES`, `PUBLIC_TYPES`,
+  `ROUTE_OPTIONS_TYPES`, `CONTAINER_IDS`, `PUBLIC_REFUSED_TYPES` and `PUBLIC_REFUSED_BOUND_IDS`
+  copy core (each constant names its core lines); the installer's suite pins them and, with a
+  core checkout beside the package or named by `MYADMIN_CORE_DIR`, compares them and the option
+  patterns with core's source: `HandlerResolver`'s lists, every `->set(X::class` of
+  `ContainerFactory` (its `use` imports resolved, with `useAutowiring(false)` and no
+  `addDefinitions` asserted), and PHP-DI's self-registered entries from core's
+  `vendor/php-di/php-di`. A core change to them needs an installer release first.
 
 No plugin registers a native route at release, so no plugin's verdict changes.
 

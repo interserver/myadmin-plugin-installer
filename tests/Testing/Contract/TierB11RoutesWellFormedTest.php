@@ -1331,7 +1331,8 @@ PHP
                 '',
                 'parameter $db asks for MyAdmin\\App\\Contracts\\DatabaseInterface',
             ],
-            'after a class-typed one' => ['public function __construct(\\DateTimeInterface $a, $c) {}', '', 'parameter $c is untyped'],
+            'after a class-typed one' => ['public function __construct(\\Psr\\Log\\LoggerInterface $a, $c) {}', '', 'parameter $c is untyped'],
+            'a class type the container does not bind' => ['public function __construct(\\DateTimeInterface $clock) {}', '', 'parameter $clock has type DateTimeInterface and no default'],
         ];
     }
 
@@ -1356,23 +1357,251 @@ PHP
     }
 
     /**
-     * Any other route's handler may come from MyAdmin's container (how a handler with
-     * dependencies is meant to be built), which no plugin environment can see: a notice.
+     * MyAdmin's container defines no plugin class (autowiring off, a closed ContainerFactory), so
+     * any other route's handler is built the same way: what the resolver cannot fill is a failure.
      *
      * @dataProvider handlersMakeCannotBuildWithoutTheContainer
      */
-    public function testANonPublicHandlerTheResolverCannotBuildAloneIsANotice(string $members, string $head, string $why): void
+    public function testANonPublicHandlerTheResolverCannotBuildIsAFailure(string $members, string $head, string $why): void
     {
         $prefix = $this->claimedClasses(['Handler' => self::handlerClass('Handler', $members, $head)]);
 
         foreach (['client', 'admin', 'client_api', 'admin_api', 'client_ajax'] as $type) {
             $findings = $this->inspectHandlerRoute($type, $prefix.'Handler');
-            $this->assertSame([], $this->failures($findings), $type.': '.$this->messages($findings));
-            $notices = $this->notices($findings);
-            $this->assertCount(1, $notices, $type.': '.$this->messages($findings));
-            $this->assertStringContainsString('cannot be built without MyAdmin\'s container: ', $notices[0]->message());
-            $this->assertStringContainsString($why, $notices[0]->message());
+            $failures = $this->failures($findings);
+            $this->assertCount(1, $failures, $type.': '.$this->messages($findings));
+            $this->assertSame([], $this->notices($findings), $type.': '.$this->messages($findings));
+            $this->assertStringContainsString('cannot be built: ', $failures[0]->message());
+            $this->assertStringContainsString($why, $failures[0]->message());
+            $this->assertStringContainsString('defines no plugin class', $failures[0]->message());
         }
+    }
+
+    /**
+     * K5.5 rule (c): a public route's handler may not ask for an identity or credential source,
+     * by name or as a subtype, in any member of its type, default or not; other types may.
+     */
+    public function testAPublicHandlerAskingForAnIdentityOrCredentialSourceIsAFailure(): void
+    {
+        $prefix = $this->claimedClasses([
+            'Session' => self::handlerClass('Session', 'public function __construct(\\MyAdmin\\App\\Contracts\\SessionInterface $s) {}'),
+            'Defaulted' => self::handlerClass('Defaulted', 'public function __construct(?\\MyAdmin\\tf $tf = null) {}'),
+            'Union' => self::handlerClass('Union', 'public function __construct(\\Psr\\Log\\LoggerInterface|\\MyAdmin\\Security\\SecretBox|null $x = null) {}'),
+            'ContainerSubtype' => 'abstract class ContainerSubtype implements \\Psr\\Container\\ContainerInterface {}',
+            'Container' => self::handlerClass('Container', 'public function __construct(?ContainerSubtype $c = null) {}'),
+        ]);
+        foreach (['Session' => 'MyAdmin\\App\\Contracts\\SessionInterface', 'Defaulted' => 'MyAdmin\\tf', 'Union' => 'MyAdmin\\Security\\SecretBox', 'Container' => 'Psr\\Container\\ContainerInterface'] as $name => $source) {
+            $failures = $this->failures($this->inspectHandlerRoute('public_api', $prefix.$name));
+            $this->assertCount(1, $failures, $name.': '.$this->messages($failures));
+            $this->assertStringContainsString('asks for '.$source.', an account identity, role or credential source', $failures[0]->message());
+            $this->assertSame([], $this->inspectHandlerRoute('client_api', $prefix.$name), $name.' is allowed off the public types');
+        }
+    }
+
+    /**
+     * `HandlerResolver::argument()` refuses a subtype of DatabaseInterface too (is_a). The interface
+     * (detain/myadmin-contracts) is not installed here, so it is declared in a process of its own.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testASubtypeOfTheDatabaseInterfaceIsRefusedLikeTheInterface(): void
+    {
+        eval('namespace MyAdmin\\App\\Contracts; interface DatabaseInterface {}');
+        $prefix = $this->claimedClasses([
+            'Db' => 'abstract class Db implements \\MyAdmin\\App\\Contracts\\DatabaseInterface {}',
+            'Handler' => self::handlerClass('Handler', 'public function __construct(?Db $db = null) {}'),
+        ]);
+        foreach (['public_api', 'client_api'] as $type) {
+            $failures = $this->failures($this->inspectHandlerRoute($type, $prefix.'Handler'));
+            $this->assertCount(1, $failures, $type.': '.$this->messages($failures));
+            $this->assertStringContainsString('parameter $db asks for MyAdmin\\App\\Contracts\\DatabaseInterface', $failures[0]->message());
+        }
+    }
+
+    /**
+     * Composer includes a class file with `include`: the /admin twin (and any second route) must
+     * not autoload a file that did not declare the class again, which would be a re-declaration fatal.
+     */
+    public function testAFileThatDeclaresAnotherClassIsLoadedOnceForBothTwins(): void
+    {
+        $prefix = $this->claimedClasses(['Typo' => 'class NotTypo {}']);
+
+        foreach (['client', 'client_api'] as $type) {
+            $failures = $this->failures($this->inspectHandlerRoute($type, $prefix.'Typo'));
+            $this->assertCount(1, $failures, $type.': '.$this->messages($failures));
+            $this->assertStringContainsString('is not declared by the file', $failures[0]->message());
+        }
+    }
+
+    /**
+     * A parameter type is autoloaded once here too: its file, if it declares another class, is not
+     * included again for the next identity source, the DatabaseInterface check or the /admin twin
+     * (which would be a fatal in this process). Core autoloads it once per is_a() check, so a
+     * public route (a check per identity and credential source) or two parameters of that type
+     * include the file twice in one request: a fatal there, so a failure here. One check (one
+     * parameter, off the public types) leaves the type undeclared, judged by name: a default fills
+     * it. A file that declares nothing itself (another file's class it autoloads does not count)
+     * can be included any number of times; one that declares a function cannot either.
+     */
+    public function testAParameterTypeWhoseFileDeclaresAnotherClassIsLoadedOnce(): void
+    {
+        $prefix = $this->claimedClasses([
+            'Svc' => 'class NotSvc {}',
+            'Other' => 'final class Other {}',
+            'Blank' => '// declares nothing',
+            'Pulls' => 'class_exists(Pulled::class);',
+            'Pulled' => 'final class Pulled {}',
+            'Helper' => 'function k8c_helper() {}',
+            'Handler' => self::handlerClass('Handler', 'public function __construct(?Svc $svc = null) {}'),
+            'Bare' => self::handlerClass('Bare', 'public function __construct(Svc $svc) {}'),
+            'Twice' => self::handlerClass('Twice', 'public function __construct(?Svc $a = null, ?Svc $b = null) {}'),
+            'Paired' => self::handlerClass('Paired', 'public function __construct(?Svc $a = null, ?Other $b = null) {}'),
+            'InUnion' => self::handlerClass('InUnion', 'public function __construct(Svc|Other|null $u = null) {}'),
+            'BlankTwice' => self::handlerClass('BlankTwice', 'public function __construct(?Blank $a = null, ?Blank $b = null) {}'),
+            'PullsTwice' => self::handlerClass('PullsTwice', 'public function __construct(?Pulls $a = null, ?Pulls $b = null) {}'),
+            'HelperTwice' => self::handlerClass('HelperTwice', 'public function __construct(?Helper $a = null, ?Helper $b = null) {}'),
+        ]);
+        $fatal = 'has type '.$prefix.'Svc, which the file a Composer autoloader here maps it to does not declare, though it declares something else';
+
+        foreach (['public_api' => '[]', 'public' => "['public' => true]"] as $type => $options) {
+            // InUnion: a union member gets only the identity checks (no DatabaseInterface check), one per source
+            foreach (['Handler' => '$svc', 'Bare' => '$svc', 'Twice' => '$a', 'Paired' => '$a', 'InUnion' => '$u'] as $name => $parameter) {
+                $failures = $this->failures($this->inspectHandlerRoute($type, $prefix.$name, $options));
+                $this->assertCount(1, $failures, $name.' on '.$type.': '.$this->messages($failures));
+                $this->assertStringContainsString('parameter '.$parameter.' '.$fatal, $failures[0]->message());
+                $this->assertStringContainsString('a PHP fatal ("Cannot declare")', $failures[0]->message());
+            }
+            $this->assertSame([], $this->inspectHandlerRoute($type, $prefix.'BlankTwice', $options));
+            $this->assertSame([], $this->inspectHandlerRoute($type, $prefix.'PullsTwice', $options));
+        }
+        foreach (['client', 'client_ajax', 'admin_api'] as $type) {
+            foreach (['Handler', 'Paired', 'InUnion', 'BlankTwice', 'PullsTwice'] as $name) {
+                $findings = $this->inspectHandlerRoute($type, $prefix.$name);
+                $this->assertSame([], $findings, $name.' on '.$type.': '.$this->messages($findings));
+            }
+            $bare = $this->failures($this->inspectHandlerRoute($type, $prefix.'Bare'));
+            $this->assertCount(1, $bare, $type.': '.$this->messages($bare));
+            $this->assertStringContainsString('parameter $svc has type '.$prefix.'Svc and no default', $bare[0]->message());
+            $twice = $this->failures($this->inspectHandlerRoute($type, $prefix.'Twice'));
+            $this->assertCount(1, $twice, $type.': '.$this->messages($twice));
+            $this->assertStringContainsString('parameter $b '.$fatal, $twice[0]->message());
+            $helper = $this->failures($this->inspectHandlerRoute($type, $prefix.'HelperTwice'));
+            $this->assertCount(1, $helper, $type.': '.$this->messages($helper));
+            $this->assertStringContainsString('parameter $b has type '.$prefix.'Helper, which the file a Composer autoloader here maps it to does not declare', $helper[0]->message());
+            $this->assertSame([], $this->inspectHandlerRoute($type, $prefix.'PullsTwice'));
+        }
+        $this->assertFalse(class_exists($prefix.'Svc', false));
+    }
+
+    /**
+     * Core's is_a() check autoloads a parameter's type: a type whose file does not compile, or that
+     * needs a parent missing from a namespace an autoloader here claims, throws out of make() on
+     * every type, default or not. A parent this environment merely lacks is not judged.
+     */
+    public function testAParameterTypeThatCannotLoadIsAFailure(): void
+    {
+        $prefix = $this->claimedClasses([
+            'Broken' => 'class Broken {',
+            'NeedsAbsent' => 'class NeedsAbsent extends Absent {}',
+            'NeedsCore' => 'class NeedsCore extends \\K8cNobodyClaims\\Base {}',
+            'BrokenType' => self::handlerClass('BrokenType', 'public function __construct(?Broken $b = null) {}'),
+            'AbsentType' => self::handlerClass('AbsentType', 'public function __construct(?NeedsAbsent $n = null) {}'),
+            'CoreType' => self::handlerClass('CoreType', 'public function __construct(?NeedsCore $n = null) {}'),
+        ]);
+
+        foreach (['public_api' => '[]', 'client' => '[]', 'admin_api' => '[]'] as $type => $options) {
+            $broken = $this->failures($this->inspectHandlerRoute($type, $prefix.'BrokenType', $options));
+            $this->assertCount(1, $broken, $type.': '.$this->messages($broken));
+            $this->assertStringContainsString('parameter $b has type '.$prefix.'Broken, whose file does not compile (ParseError: ', $broken[0]->message());
+            $absent = $this->failures($this->inspectHandlerRoute($type, $prefix.'AbsentType', $options));
+            $this->assertCount(1, $absent, $type.': '.$this->messages($absent));
+            $this->assertStringContainsString('parameter $n has type '.$prefix.'NeedsAbsent, which cannot be loaded: it needs "'.$prefix.'Absent"', $absent[0]->message());
+            $this->assertSame([], $this->inspectHandlerRoute($type, $prefix.'CoreType', $options));
+        }
+    }
+
+    /**
+     * The plugin's own service class is not one MyAdmin's container binds (autowiring is off), so
+     * without a default it is never filled; a binding PHP-DI keys by exact name is not found under
+     * another case either.
+     */
+    public function testAClassTypeTheContainerDoesNotBindNeedsADefault(): void
+    {
+        $prefix = $this->claimedClasses([
+            'Svc' => 'final class Svc {}',
+            'Own' => self::handlerClass('Own', 'public function __construct(Svc $svc) {}'),
+            'OwnDefaulted' => self::handlerClass('OwnDefaulted', 'public function __construct(?Svc $svc = null) {}'),
+            'Lower' => self::handlerClass('Lower', 'public function __construct(\\psr\\log\\loggerinterface $log) {}'),
+            'Exact' => self::handlerClass('Exact', 'public function __construct(\\Psr\\Log\\LoggerInterface $log) {}'),
+        ]);
+
+        foreach (['client', 'admin_api', 'public_api'] as $type) {
+            $own = $this->failures($this->inspectHandlerRoute($type, $prefix.'Own'));
+            $this->assertCount(1, $own, $type.': '.$this->messages($own));
+            $this->assertStringContainsString('parameter $svc has type '.$prefix.'Svc and no default, and MyAdmin\'s container does not provide it', $own[0]->message());
+            $lower = $this->failures($this->inspectHandlerRoute($type, $prefix.'Lower'));
+            $this->assertCount(1, $lower, $type.': '.$this->messages($lower));
+            $this->assertStringContainsString('parameter $log has type psr\\log\\loggerinterface and no default', $lower[0]->message());
+            foreach (['OwnDefaulted', 'Exact'] as $name) {
+                $findings = $this->inspectHandlerRoute($type, $prefix.$name);
+                $this->assertSame([], $findings, $name.' on '.$type.': '.$this->messages($findings));
+            }
+        }
+    }
+
+    /**
+     * PHP-DI binds Invoker\InvokerInterface to the container itself, and core judges a public
+     * handler's resolved value as well as its declared type: refused on a public type, by its
+     * exact name only (another case is not the container's id, so a default fills it).
+     */
+    public function testAPublicHandlerAskingForABindingWhoseValueIsTheContainerIsAFailure(): void
+    {
+        $prefix = $this->claimedClasses([
+            'Invoker' => self::handlerClass('Invoker', 'public function __construct(?\\Invoker\\InvokerInterface $invoker = null) {}'),
+            'LowerInvoker' => self::handlerClass('LowerInvoker', 'public function __construct(?\\invoker\\invokerinterface $invoker = null) {}'),
+        ]);
+
+        foreach (['public_api' => '[]', 'public_file' => "['public' => true]"] as $type => $options) {
+            $failures = $this->failures($this->inspectHandlerRoute($type, $prefix.'Invoker', $options));
+            $this->assertCount(1, $failures, $type.': '.$this->messages($failures));
+            $this->assertStringContainsString('parameter $invoker asks for Invoker\\InvokerInterface, which MyAdmin\'s container answers with the container itself', $failures[0]->message());
+            $this->assertSame([], $this->inspectHandlerRoute($type, $prefix.'LowerInvoker', $options));
+        }
+        $this->assertSame([], $this->inspectHandlerRoute('client_api', $prefix.'Invoker'));
+    }
+
+    /**
+     * A parameter type that cannot load in a plugin's CI because it extends a core identity class
+     * (here MyAdmin\Accounts, not installed) is a subtype of it all the same: refused on a public
+     * type; elsewhere it only needs its default.
+     */
+    public function testAParameterTypeThatNeedsAMissingIdentitySourceIsTakenForItsSubtype(): void
+    {
+        $this->assertFalse(class_exists('MyAdmin\\Accounts'), 'this test needs MyAdmin\\Accounts absent');
+        $prefix = $this->claimedClasses([
+            'MyAccounts' => 'class MyAccounts extends \\MyAdmin\\Accounts {}',
+            'Handler' => self::handlerClass('Handler', 'public function __construct(?MyAccounts $accounts = null) {}'),
+        ]);
+
+        $failures = $this->failures($this->inspectHandlerRoute('public_api', $prefix.'Handler'));
+        $this->assertCount(1, $failures, $this->messages($failures));
+        $this->assertStringContainsString('parameter $accounts asks for MyAdmin\\Accounts, an account identity', $failures[0]->message());
+        $this->assertSame([], $this->inspectHandlerRoute('client_api', $prefix.'Handler'));
+    }
+
+    /**
+     * An unknown route type is one failure (the type check's), never a second "may not have a
+     * native handler" for the same type.
+     */
+    public function testAnUnknownRouteTypeOnANativeRouteIsReportedOnce(): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => self::handlerClass()]);
+
+        $failures = $this->failures($this->inspectHandlerRoute('bogus', $prefix.'Handler'));
+
+        $this->assertCount(1, $failures, $this->messages($failures));
+        $this->assertStringContainsString('route type "bogus" is not one of the router\'s permission buckets', $failures[0]->message());
     }
 
     public function testAHandlerTheResolverCanBuildIsValidOnEveryType(): void
@@ -1381,7 +1610,7 @@ PHP
             'Plain' => self::handlerClass('Plain'),
             'Seamed' => self::handlerClass(
                 'Seamed',
-                'public function __construct(\\DateTimeInterface $clock, ?\\Closure $seam = null, int $limit = 5, $raw = null, int|string $u = 1) {}'
+                'public function __construct(\\Psr\\Log\\LoggerInterface $log, \\Psr\\Http\\Message\\ResponseFactoryInterface $responses, ?\\Closure $seam = null, int $limit = 5, $raw = null, int|string $u = 1, ?\\DateTimeInterface $clock = null) {}'
             ),
             'Base' => self::handlerClass('Base'),
             'Child' => 'final class Child extends Base {}',
@@ -1510,18 +1739,28 @@ PHP
 
     // --- source -------------------------------------------------------------
 
-    public function testANativeHandlerWithASourceFileIsAFailureInBothModes(): void
+    /**
+     * MyAdmin autoloads a native handler and never loads the source file, so the route is served
+     * as if none were given: a notice telling the author the source is ignored, not a failure.
+     * A null (or empty) source registers no requirement in the Loader (`$source != ''`), so it is
+     * no source at all.
+     */
+    public function testANativeHandlerWithASourceFileIsANoticeInBothModes(): void
     {
         $body = "        \$loader->add_route_requirement('client_api', Handler::class, '/src/handler.php', '/apiv2/k8c', ['GET']);\n"
+            ."        \$loader->add_route_requirement('client_api', Handler::class, null, '/apiv2/k8c/null', ['GET']);\n"
             ."        \$loader->add_route_requirement('client', 'legacy_page', '/src/legacy_page.php', '/legacy_page', ['GET']);";
 
         foreach (['execute' => [], 'source-scan' => ['paramType' => '\\DateTimeImmutable ']] as $mode => $options) {
             $class = $this->makePlugin($body, $options + ['after' => self::handlerClass()]);
-            $failures = $this->failures($this->inspect($class));
-            $this->assertCount(1, $failures, $mode.': '.$this->messages($failures));
-            $this->assertStringContainsString('also gives the source file "/src/handler.php"', $failures[0]->message());
-            $this->assertSame('/apiv2/k8c', $failures[0]->context()['path']);
-            $this->assertSame($mode, $failures[0]->context()['mode']);
+            $findings = $this->inspect($class);
+            $this->assertSame([], $this->failures($findings), $mode.': '.$this->messages($findings));
+            $notices = $this->notices($findings);
+            $this->assertCount(1, $notices, $mode.': '.$this->messages($findings));
+            $this->assertStringContainsString('also gives the source file "/src/handler.php", which MyAdmin ignores', $notices[0]->message());
+            $this->assertStringContainsString('The route is served without it; drop the source', $notices[0]->message());
+            $this->assertSame('/apiv2/k8c', $notices[0]->context()['path']);
+            $this->assertSame($mode, $notices[0]->context()['mode']);
         }
     }
 
@@ -1604,8 +1843,8 @@ PHP
     public static function malformedOptions(): array
     {
         return [
-            'misspelt key' => ['client', "['middelware' => ['A' => 'b']]", 'option "middelware" is not one MyAdmin reads'],
-            'list instead of map' => ['client', "[['RequireAcl' => 'x']]", 'option #0 is not one MyAdmin reads'],
+            'misspelt key' => ['client', "['middelware' => ['A' => 'b']]", 'route option "middelware" is not one MyAdmin reads'],
+            'list instead of map' => ['client', "[['RequireAcl' => 'x']]", 'route option #0 is not one MyAdmin reads'],
             'legacy not a name' => ['admin', "['legacy' => 'old-page']", '"legacy" must name the page function'],
             'legacy not a string' => ['admin', "['legacy' => 5]", 'not integer 5'],
             'legacy empty' => ['client', "['legacy' => '']", '"legacy" must name the page function'],
@@ -1618,13 +1857,15 @@ PHP
             'fallback keyed pair' => ['client_api', "['fallback' => ['c' => 'Old', 'm' => 'get']]", '"fallback" must be a legacy handler'],
             'fallback false' => ['client_api', "['fallback' => false]", 'not false'],
             'fallback empty' => ['client_api', "['fallback' => '']", 'not ""'],
+            'fallback pair, method not a name' => ['client_api', "['fallback' => ['\\\\A\\\\B', 'a-b']]", '"fallback" must be a legacy handler'],
+            'fallback pair, empty method' => ['client_api', "['fallback' => ['A\\\\B', '']]", '"fallback" must be a legacy handler'],
             'middleware a string' => ['client', "['middleware' => 'RequireAcl']", 'but it is "RequireAcl"'],
             'middleware false' => ['client', "['middleware' => false]", 'but it is false'],
             'middleware a list' => ['client', "['middleware' => ['RequireAcl']]", 'but entry #0 names no class'],
             'middleware key not a class' => ['client', "['middleware' => ['require-acl' => 'x']]", 'but entry "require-acl" names no class'],
             'middleware argument not scalar' => ['admin_api', "['middleware' => ['RequireAcl' => ['x']]]", 'but the argument of RequireAcl is an array'],
-            'middleware on public_api' => ['public_api', "['middleware' => ['RequireAcl' => 'x']]", 'a "public_api" route may not carry "middleware"'],
-            'middleware on public' => ['public', "['public' => true, 'middleware' => ['RequireAcl' => 'x']]", 'a "public" route may not carry "middleware"'],
+            'middleware on public_api' => ['public_api', "['middleware' => ['RequireAcl' => 'x']]", 'route option "middleware" is not allowed on a "public_api" route: '],
+            'middleware on public' => ['public', "['public' => true, 'middleware' => ['RequireAcl' => 'x']]", 'route option "middleware" is not allowed on a "public" route: '],
             'public a string on a non-public type' => ['client_api', "['public' => 'yes']", '"public" must be true or false, not "yes"'],
         ];
     }
@@ -1689,6 +1930,14 @@ PHP
         $this->assertSame(['legacy', 'fallback', 'middleware', 'public'], TierB11RoutesWellFormed::ROUTE_OPTIONS);
         $this->assertSame('Psr\\Http\\Server\\RequestHandlerInterface', TierB11RoutesWellFormed::HANDLER_INTERFACE);
         $this->assertSame('MyAdmin\\App\\Contracts\\DatabaseInterface', TierB11RoutesWellFormed::DATABASE_INTERFACE);
+        $this->assertCount(24, TierB11RoutesWellFormed::CONTAINER_IDS);
+        $this->assertContains('Psr\\Log\\LoggerInterface', TierB11RoutesWellFormed::CONTAINER_IDS);
+        $this->assertNotContains('DateTimeInterface', TierB11RoutesWellFormed::CONTAINER_IDS);
+        $this->assertCount(12, TierB11RoutesWellFormed::PUBLIC_REFUSED_TYPES);
+        $this->assertContains('MyAdmin\\Security\\SecretBox', TierB11RoutesWellFormed::PUBLIC_REFUSED_TYPES);
+        $this->assertSame(['Invoker\\InvokerInterface'], TierB11RoutesWellFormed::PUBLIC_REFUSED_BOUND_IDS);
+        $this->assertSame([], array_diff(TierB11RoutesWellFormed::PUBLIC_REFUSED_BOUND_IDS, TierB11RoutesWellFormed::CONTAINER_IDS));
+        $this->assertSame([], array_intersect(TierB11RoutesWellFormed::PUBLIC_REFUSED_BOUND_IDS, TierB11RoutesWellFormed::PUBLIC_REFUSED_TYPES));
         $this->assertSame([], array_diff(TierB11RoutesWellFormed::NATIVE_TYPES, TierB11RoutesWellFormed::VALID_TYPES));
         $this->assertSame([], array_diff(TierB11RoutesWellFormed::ROUTE_OPTIONS_TYPES, TierB11RoutesWellFormed::NATIVE_TYPES));
     }
@@ -1729,10 +1978,83 @@ PHP
         $this->assertStringContainsString('use '.TierB11RoutesWellFormed::DATABASE_INTERFACE.';', $resolver);
         $this->assertStringContainsString('use '.TierB11RoutesWellFormed::HANDLER_INTERFACE.';', $resolver);
         $this->assertSame($list($file('Http/Legacy/HandlerAttributes.php'), 'PUBLIC_TYPES'), TierB11RoutesWellFormed::PUBLIC_TYPES);
+        // IDENTITY_SOURCES + CREDENTIAL_SOURCES, written as ::class (or a quoted name) in core
+        $classList = function (string $source, string $const): array {
+            $this->assertSame(1, preg_match('/const\\s+'.$const.'\\s*=\\s*\\[(.*?)\\];/s', $source, $m), $const);
+            preg_match_all("/\\\\?([A-Za-z_\\\\]+)::class|'([^']+)'/", $m[1], $items, PREG_SET_ORDER);
+            return array_map(function (array $i) {
+                return isset($i[2]) && $i[2] !== '' ? str_replace('\\\\', '\\', $i[2]) : $i[1];
+            }, $items);
+        };
+        $identity = array_map(function (string $name) {
+            return $name === 'ContainerInterface' ? 'Psr\\Container\\ContainerInterface' : $name;
+        }, array_merge($classList($resolver, 'IDENTITY_SOURCES'), $classList($resolver, 'CREDENTIAL_SOURCES')));
+        $this->assertSame($identity, TierB11RoutesWellFormed::PUBLIC_REFUSED_TYPES);
+        // every id ContainerFactory sets, its use imports resolved, plus PHP-DI's four
+        $factory = (string)$file('App/ContainerFactory.php');
+        preg_match_all('/^use\\s+([^;\\s]+)(?:\\s+as\\s+(\\w+))?;/m', $factory, $uses, PREG_SET_ORDER);
+        $imports = [];
+        foreach ($uses as $use) {
+            $imports[isset($use[2]) ? $use[2] : substr((string)strrchr('\\'.$use[1], '\\'), 1)] = $use[1];
+        }
+        preg_match_all('/->set\\(\\s*\\\\?([A-Za-z_\\\\]+)::class/', $factory, $sets);
+        $ids = array_map(function (string $name) use ($imports) {
+            return strpos($name, '\\') !== false ? $name : ($imports[$name] ?? 'MyAdmin\\App\\'.$name);
+        }, $sets[1]);
+        // the list is closed only while autowiring is off and nothing else adds definitions
+        $this->assertStringContainsString('->useAutowiring(false);', $factory);
+        $this->assertStringNotContainsString('addDefinitions', $factory);
+        // PHP-DI's own entries (core's vendor copy when there is one): every id, and which of them
+        // hold the container itself, an identity source on a public route by value
+        $phpDi = $this->phpDiSelfEntries(rtrim($core, '/').'/vendor/php-di/php-di/src/Container.php');
+        if ($phpDi === null) {
+            $phpDi = [
+                'DI\\Container' => true,
+                'Psr\\Container\\ContainerInterface' => true,
+                'DI\\FactoryInterface' => true,
+                'Invoker\\InvokerInterface' => true,
+            ];
+        }
+        $ids = array_merge($ids, array_keys($phpDi));
+        $byValue = array_values(array_diff(array_keys(array_filter($phpDi)), TierB11RoutesWellFormed::PUBLIC_REFUSED_TYPES));
+        $this->assertSame($byValue, TierB11RoutesWellFormed::PUBLIC_REFUSED_BOUND_IDS);
+        $expected = TierB11RoutesWellFormed::CONTAINER_IDS;
+        sort($ids);
+        sort($expected);
+        $this->assertSame($expected, $ids);
         $this->assertSame($list($file('Http/Kernel/MiddlewareGroups.php'), 'ROUTE_OPTIONS_TYPES'), TierB11RoutesWellFormed::ROUTE_OPTIONS_TYPES);
         $table = $file('Http/Kernel/RouteTable.php');
         $this->assertSame($pattern($table, 'FUNCTION_NAME'), TierB11RoutesWellFormed::FUNCTION_NAME);
         $this->assertSame($pattern($table, 'METHOD_NAME'), TierB11RoutesWellFormed::FUNCTION_NAME);
         $this->assertSame($pattern($table, 'CLASS_NAME'), TierB11RoutesWellFormed::OPTION_CLASS_NAME);
+    }
+
+    /**
+     * PHP-DI's self-registered entries, read from its Container constructor's `resolvedEntries`
+     * literal: id => whether the value is the container (`$this` or its delegate), or null when
+     * the file is not at hand.
+     *
+     * @return array<string,bool>|null
+     */
+    private function phpDiSelfEntries(string $path): ?array
+    {
+        if (!is_file($path)) {
+            return null;
+        }
+        $source = (string)file_get_contents($path);
+        $this->assertSame(1, preg_match('/\\$this->resolvedEntries\\s*=\\s*\\[(.*?)\\];/s', $source, $m), 'resolvedEntries');
+        preg_match_all('/^use\\s+([^;\\s]+);/m', $source, $uses);
+        $imports = [];
+        foreach ($uses[1] as $use) {
+            $imports[substr((string)strrchr('\\'.$use, '\\'), 1)] = $use;
+        }
+        preg_match_all('/([A-Za-z_\\\\]+)::class\\s*=>\\s*([^,\\]]+)/', $m[1], $entries, PREG_SET_ORDER);
+        $this->assertNotSame([], $entries);
+        $result = [];
+        foreach ($entries as $entry) {
+            $name = $entry[1] === 'self' ? 'DI\\Container' : ($imports[$entry[1]] ?? 'DI\\'.$entry[1]);
+            $result[$name] = in_array(trim($entry[2]), ['$this', '$this->delegateContainer'], true);
+        }
+        return $result;
     }
 }
