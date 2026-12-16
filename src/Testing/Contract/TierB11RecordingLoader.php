@@ -51,6 +51,10 @@ use MyAdmin\Plugins\Loader;
  * tuple's 4th element onto the registrations that call produced: the options recorded are the
  * ones the real Loader stored, never a model of them. Every registration has an `options` key,
  * null when the stored tuple has no 4th element.
+ *
+ * Every registration also keeps the `source` argument it was made with (`''` from
+ * `add_handler()`), so B-11 can tell a native handler registered with a source file, which the
+ * Loader turns into a requirement named after the class, from one registered without.
  */
 class TierB11RecordingLoader extends Loader
 {
@@ -95,6 +99,7 @@ class TierB11RecordingLoader extends Loader
                 'function' => $function,
                 'methods' => $methods,
                 'options' => null,
+                'source' => $source,
                 'line' => $this->currentLine,
             ];
             return;
@@ -108,6 +113,7 @@ class TierB11RecordingLoader extends Loader
                 'function' => $route[1],
                 'methods' => $route[2],
                 'options' => null,
+                'source' => $source,
                 'line' => $this->currentLine,
             ];
         }

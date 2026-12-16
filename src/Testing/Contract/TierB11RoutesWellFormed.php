@@ -107,17 +107,21 @@ use ReflectionMethod;
  *  6. **a native handler can be served** (core plan_psr.md K5.2, K8.3a) — a string handler
  *     containing a backslash is a native handler class to MyAdmin's router
  *     (`HandlerResolver::isNativeHandler()`), registered with `Loader::add_handler()` and an
- *     empty source: a valid route target, not a function name. Three things about one are
- *     real breaks, each a 500 on every request to the route, and FAIL: the name is not a
- *     namespaced class name once its leading `\` are trimmed (`HandlerResolver::make()`
- *     refuses it before any lookup); the route type may not have a native handler
- *     ({@see NATIVE_TYPES}, plus `public`/`public_file` only with the `['public' => true]`
- *     option, `HandlerResolver::allowsType()`); and the class is missing although a Composer
- *     autoloader in this environment claims its namespace. When no autoloader claims the
- *     namespace (a core class seen from a plugin's own CI, say) the class cannot be judged
- *     here and that is a NOTICE, never a failure. The class is looked up with Composer's
- *     `ClassLoader::findFile()` and never loaded: loading it could fatal on an interface
- *     (`Psr\Http\Server\RequestHandlerInterface`) the plugin's test environment lacks.
+ *     empty source: a valid route target, not a function name. The check is structural (see
+ *     "WHAT THE NATIVE CHECK VERIFIES" below): it never builds or runs the handler. These FAIL,
+ *     each a 500 on every request to the route (or a route that never answers as registered):
+ *     the name is not a namespaced class name once its leading `\` are trimmed
+ *     (`HandlerResolver::make()` refuses it before any lookup); the route type may not have a
+ *     native handler ({@see NATIVE_TYPES}, plus `public`/`public_file` only with the
+ *     `['public' => true]` option, `HandlerResolver::allowsType()`); the class is missing
+ *     although a Composer autoloader in this environment claims its namespace (or the file
+ *     that autoloader maps it to does not declare it, or does not compile); the class does not
+ *     implement `Psr\Http\Server\RequestHandlerInterface`; a public route's class cannot be
+ *     built without arguments; the registration gives a source file (a native handler is
+ *     autoloaded, never loaded as a requirement); and the route options are malformed
+ *     ({@see checkOptions()}). What this environment cannot answer (no autoloader claims the
+ *     namespace, the class needs a core class or the PSR interface to load, a non-public
+ *     route's class needs MyAdmin's container) is a NOTICE, never a failure.
  *  7. **no registration is refused or throws** (core plan_psr.md K8.2) — the Loader refuses a
  *     call with more arguments than the method declares (`ArgumentCountError`, so a route
  *     option is never dropped silently), and `add_handler()` is typed. A refused or throwing
@@ -127,8 +131,40 @@ use ReflectionMethod;
  *
  * Deliberately **not** asserted: whether the handler file exists, and whether the source path
  * resolves. That is Tier-B-9/B-10's subject; B-11 observes the registered route, they observe
- * what it points at. Nor are route options judged beyond what a native handler needs: their
- * vocabulary (`middleware`, `fallback`, `legacy`) is MyAdmin's, and its route-table tests own it.
+ * what it points at. Route options are judged for their shape only (the four keys
+ * `add_handler()` documents, each in the shape MyAdmin reads): whether a `middleware` class has
+ * a factory in MyAdmin's registry is MyAdmin's to say, and its route-table tests own it.
+ *
+ * ---------------------------------------------------------------------------------
+ * WHAT THE NATIVE CHECK VERIFIES, AND WHY IT STOPS THERE (core plan_psr.md K8.3a)
+ * ---------------------------------------------------------------------------------
+ * The catalogue executes plugin code rather than reflecting over it, and B-11 executes the
+ * requirements handler. It does not execute a native handler: that needs a PSR-7 request and
+ * MyAdmin's kernel and container, which a plugin's environment does not have, and a handler
+ * run outside them would prove nothing about the route. So the native check is structural,
+ * and it stops exactly where `HandlerResolver::make()` would need the container:
+ *
+ *  - the class is located without loading (`ClassLoader::findFile()`), then **autoloaded**
+ *    (only when located: never through Composer's include path). Loading runs no plugin
+ *    method; it declares the class. A missing parent class or interface is a thrown `Error`
+ *    on PHP 7.4+ (`zend_do_link_class()` fetches with `ZEND_FETCH_CLASS_EXCEPTION`), which is
+ *    caught and judged: missing from a namespace an autoloader here claims is the plugin's
+ *    defect, otherwise (a core base class, or the PSR interface itself not installed) it is
+ *    a NOTICE. A declaration that does not fit the interface (an incompatible `handle()`, an
+ *    abstract method left) is a PHP compile-time fatal that cannot be caught: it ends the test
+ *    process, as it would end every request to the route in production;
+ *  - `implementsInterface(RequestHandlerInterface)`, as `make()` does (HandlerResolver.php:124).
+ *    A class that loads while that interface is not installed cannot implement it;
+ *  - instantiable, and every constructor parameter one `make()` can fill without the
+ *    container: a default, or a class type (left to the container, so not judged here). An
+ *    untyped, builtin, union or intersection parameter without a default, or one typed
+ *    `MyAdmin\App\Contracts\DatabaseInterface` (refused even with a default), cannot be
+ *    filled (HandlerResolver.php:251-280). For a public route ({@see PUBLIC_TYPES}) that is a
+ *    FAILURE: `make()` never takes a public handler from the container (:109-113). For any
+ *    other route it is a NOTICE: MyAdmin's container may define the class (:109-118), which
+ *    is how a handler with dependencies is meant to be built, and this environment cannot see
+ *    that definition. The identity and credential rules for public handlers' parameters
+ *    (`IDENTITY_SOURCES`, `CREDENTIAL_SOURCES`) are core classes and stay core's.
  *
  * ---------------------------------------------------------------------------------
  * THE HANDLER RUNS UNDER A BUFFER, AND THIS INSPECTOR REPORTS WHAT IT PRINTS (R-8)
@@ -183,9 +219,18 @@ class TierB11RoutesWellFormed implements PluginInspector
         'client_api', 'admin_api', 'public_api',
     ];
 
+    /*
+     * The four lists below mirror MyAdmin core (this package must not load core's include/ at
+     * run time). Each names the core line it copies, as of core 40d2f95506; the installer's
+     * TierB11RoutesWellFormedTest pins the values, and compares them with core's source when
+     * a core checkout is beside this package or named by MYADMIN_CORE_DIR. A change in core
+     * needs an installer release first.
+     */
+
     /**
      * Route types that may have a native handler: MyAdmin's
-     * `MyAdmin\Http\Kernel\HandlerResolver::NATIVE_TYPES` (core plan_psr.md K5.2).
+     * `MyAdmin\Http\Kernel\HandlerResolver::NATIVE_TYPES` (include/Http/Kernel/HandlerResolver.php:57,
+     * core plan_psr.md K5.2).
      *
      * @var array<int,string>
      */
@@ -193,11 +238,71 @@ class TierB11RoutesWellFormed implements PluginInspector
 
     /**
      * Route types that may have a native handler only with the `['public' => true]` option:
-     * `HandlerResolver::OPT_IN_PUBLIC_TYPES`.
+     * `HandlerResolver::OPT_IN_PUBLIC_TYPES` (HandlerResolver.php:60, read by `allowsType()`, :83-89).
      *
      * @var array<int,string>
      */
     const OPT_IN_PUBLIC_TYPES = ['public', 'public_file'];
+
+    /**
+     * Route types whose native handler `HandlerResolver::make()` builds as a public one (never
+     * from the container): `MyAdmin\Http\Legacy\HandlerAttributes::PUBLIC_TYPES`
+     * (include/Http/Legacy/HandlerAttributes.php:68), which `DispatchHandler` passes as make()'s
+     * `$public` (include/Http/Kernel/DispatchHandler.php:61).
+     *
+     * @var array<int,string>
+     */
+    const PUBLIC_TYPES = ['public', 'public_file', 'public_api'];
+
+    /**
+     * Route types whose middleware group runs a route's `middleware` option:
+     * `MyAdmin\Http\Kernel\MiddlewareGroups::ROUTE_OPTIONS_TYPES`
+     * (include/Http/Kernel/MiddlewareGroups.php:73). A tuple of any other type that carries one is
+     * refused by `RouteTypeMiddleware` (include/Http/Middleware/RouteTypeMiddleware.php:38).
+     *
+     * @var array<int,string>
+     */
+    const ROUTE_OPTIONS_TYPES = ['client_api', 'admin_api', 'client', 'admin', 'client_ajax'];
+
+    /**
+     * The route option keys MyAdmin reads from a tuple's 4th element, the ones
+     * `Loader::add_handler()` documents. Any other key is ignored by MyAdmin, so a misspelt
+     * `middleware` would serve the route without its gate: B-11 fails it.
+     *
+     * @var array<int,string>
+     */
+    const ROUTE_OPTIONS = ['legacy', 'fallback', 'middleware', 'public'];
+
+    /**
+     * The interface a native handler implements (`HandlerResolver::make()`, :124).
+     *
+     * @var string
+     */
+    const HANDLER_INTERFACE = 'Psr\\Http\\Server\\RequestHandlerInterface';
+
+    /**
+     * The constructor parameter type `HandlerResolver::make()` always refuses, default or not
+     * (HandlerResolver.php:260): production binds a database that does not implement it.
+     *
+     * @var string
+     */
+    const DATABASE_INTERFACE = 'MyAdmin\\App\\Contracts\\DatabaseInterface';
+
+    /**
+     * A plain PHP function name: what the `legacy` option names, and the string shape of a
+     * `fallback` (core `RouteTable::FUNCTION_NAME`, include/Http/Kernel/RouteTable.php:90; METHOD_NAME, :94, is the same pattern).
+     *
+     * @var string
+     */
+    const FUNCTION_NAME = '/^[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*\z/';
+
+    /**
+     * The class of a `[Class, method]` fallback and a `middleware` key: a class name, optionally
+     * namespaced, with or without a leading backslash (core `RouteTable::CLASS_NAME`, :92).
+     *
+     * @var string
+     */
+    const OPTION_CLASS_NAME = '/^\\\\?[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*(?:\\\\[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*)*\z/';
 
     /**
      * A class name, optionally namespaced: MyAdmin's `RouteTable::CLASS_NAME` without the
@@ -786,6 +891,11 @@ class TierB11RoutesWellFormed implements PluginInspector
                 $context
             );
         }
+        $findings = array_merge(
+            $findings,
+            $this->checkNativeSource($registration, $context),
+            $this->checkOptions($registration, $context)
+        );
         $located = self::locateClass($class);
         if ($located === 'missing') {
             $findings[] = Finding::failure(
@@ -801,8 +911,359 @@ class TierB11RoutesWellFormed implements PluginInspector
                     .' environment claims its namespace, so whether it exists is left to an environment that has it',
                 $context
             );
+        } else {
+            $findings = array_merge($findings, $this->checkHandlerClass($class, $type, $context));
         }
         return $findings;
+    }
+
+    /**
+     * A native handler is autoloaded: a registration that also gives a source file (only
+     * `add_route_requirement()` can) registers that file as a function requirement keyed by
+     * the class name, which nothing loads for a native route.
+     *
+     * The Loader's own test (`$source != ''`, `Loader::add_route_requirement()`) decides
+     * whether a requirement is registered, so the same test decides here.
+     *
+     * @param array<string,mixed> $registration
+     * @param array<string,mixed> $context
+     * @return array<int,Finding>
+     */
+    private function checkNativeSource(array $registration, array $context)
+    {
+        if (!array_key_exists('source', $registration) || !($registration['source'] != '')) {
+            return [];
+        }
+        $source = $registration['source'];
+        return [Finding::failure(
+            $this->id(),
+            'native handler route also gives the source file '
+                .(is_string($source) ? '"'.$source.'"' : gettype($source))
+                .', which the Loader registers as a function requirement named after the class; MyAdmin autoloads a'
+                .' native handler and never loads a requirement for it, so the file is dead weight or a second way'
+                .' to declare the class. Register the route with add_handler() (or add_route_requirement() with an'
+                .' empty source)',
+            $context
+        )];
+    }
+
+    /**
+     * The route options (the tuple's 4th element) are in the shapes MyAdmin reads.
+     *
+     * Only `add_handler()` stores options, so only a native route has any. Each rule is one
+     * MyAdmin applies, and each malformed value is one MyAdmin would silently treat as absent
+     * or refuse at run time:
+     *
+     *  - a key outside {@see ROUTE_OPTIONS} is ignored (a misspelt `middleware` drops the gate);
+     *  - `legacy` (null allowed: no derived name) names the page function, a plain PHP function
+     *    name, as `PageDispatchGuard` and `LegacyPageShim` compare it;
+     *  - `fallback` (null allowed: none) is a plain function name or a `[Class, method]` list,
+     *    `RouteTable::hasFallback()` (core include/Http/Kernel/RouteTable.php:109-117); anything
+     *    else counts as no fallback, so the rollback (`HTTP_KERNEL_NATIVE` off) 404s the route;
+     *  - `middleware` (null or `[]`: none) is a `[MiddlewareClass => scalar argument]` map, as
+     *    `MiddlewareGroups::routeMiddleware()` requires before it builds anything (core
+     *    include/Http/Kernel/MiddlewareGroups.php:387-420), and only on a type whose group runs
+     *    it ({@see ROUTE_OPTIONS_TYPES}); whether the class has a factory is core's to judge;
+     *  - `public` (null allowed) is a bool: `allowsType()` reads only exactly `true`. On an
+     *    opt-in public type a non-true value is already the route-type failure, so it is not
+     *    reported twice.
+     *
+     * @param array<string,mixed> $registration
+     * @param array<string,mixed> $context
+     * @return array<int,Finding>
+     */
+    private function checkOptions(array $registration, array $context)
+    {
+        $options = isset($registration['options']) ? $registration['options'] : null;
+        if (!is_array($options)) {
+            return [];
+        }
+        $type = $registration['type'];
+        $problems = [];
+        foreach (array_keys($options) as $key) {
+            if (!in_array($key, self::ROUTE_OPTIONS, true)) {
+                $problems[] = 'option '.(is_string($key) ? '"'.$key.'"' : '#'.$key).' is not one MyAdmin reads ('
+                    .implode(', ', self::ROUTE_OPTIONS).'), so it is ignored: a misspelt "middleware" would serve'
+                    .' the route without its gate';
+            }
+        }
+        $legacy = isset($options['legacy']) ? $options['legacy'] : null;
+        if ($legacy !== null && (!is_string($legacy) || preg_match(self::FUNCTION_NAME, $legacy) !== 1)) {
+            $problems[] = '"legacy" must name the page function the route stands for (a plain PHP function name),'
+                .' not '.self::describeValue($legacy).'; PageDispatchGuard and the ?choice= shim compare it with a'
+                .' function name, so this one names none';
+        }
+        if (isset($options['fallback']) && !self::isFallback($options['fallback'])) {
+            $problems[] = '"fallback" must be a legacy handler, a plain function name or a [Class, method] pair, not '
+                .self::describeValue($options['fallback']).'; MyAdmin counts anything else as no fallback, so with'
+                .' HTTP_KERNEL_NATIVE off the route answers 404 instead of its old handler';
+        }
+        $middleware = isset($options['middleware']) ? $options['middleware'] : null;
+        if ($middleware !== null && $middleware !== []) {
+            $malformed = self::middlewareProblem($middleware);
+            if ($malformed !== null) {
+                $problems[] = '"middleware" must be a [MiddlewareClass => argument] map with a scalar argument, but '
+                    .$malformed.'; MyAdmin refuses the route (MiddlewareGroups::routeMiddleware()) and it answers 500';
+            }
+            if (is_string($type) && !in_array($type, self::ROUTE_OPTIONS_TYPES, true)) {
+                $problems[] = 'a "'.$type.'" route may not carry "middleware": its middleware group does not run the'
+                    .' list, so MyAdmin refuses the route (RouteTypeMiddleware) and it answers 500 (allowed on '
+                    .implode(', ', self::ROUTE_OPTIONS_TYPES).')';
+            }
+        }
+        $public = isset($options['public']) ? $options['public'] : null;
+        if ($public !== null && !is_bool($public) && !in_array($type, self::OPT_IN_PUBLIC_TYPES, true)) {
+            $problems[] = '"public" must be true or false, not '.self::describeValue($public)
+                .'; MyAdmin reads only exactly true';
+        }
+        $findings = [];
+        foreach ($problems as $problem) {
+            $findings[] = Finding::failure($this->id(), 'route option '.$problem, $context);
+        }
+        return $findings;
+    }
+
+    /**
+     * `RouteTable::hasFallback()`'s two shapes (core include/Http/Kernel/RouteTable.php:109-117).
+     *
+     * @param mixed $fallback
+     * @return bool
+     */
+    private static function isFallback($fallback)
+    {
+        if (is_string($fallback)) {
+            return preg_match(self::FUNCTION_NAME, $fallback) === 1;
+        }
+        return is_array($fallback) && array_keys($fallback) === [0, 1]
+            && is_string($fallback[0]) && preg_match(self::OPTION_CLASS_NAME, $fallback[0]) === 1
+            && is_string($fallback[1]) && preg_match(self::FUNCTION_NAME, $fallback[1]) === 1;
+    }
+
+    /**
+     * What makes a non-empty `middleware` value unbuildable, or null when its shape is right.
+     *
+     * @param mixed $middleware neither null nor []
+     * @return string|null
+     */
+    private static function middlewareProblem($middleware)
+    {
+        if (!is_array($middleware)) {
+            return 'it is '.self::describeValue($middleware);
+        }
+        foreach ($middleware as $class => $argument) {
+            if (!is_string($class) || preg_match(self::OPTION_CLASS_NAME, $class) !== 1) {
+                return 'entry '.(is_string($class) ? '"'.$class.'"' : '#'.$class).' names no class';
+            }
+            if (!is_scalar($argument)) {
+                return 'the argument of '.$class.' is '.self::describeValue($argument);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @param mixed $value
+     * @return string
+     */
+    private static function describeValue($value)
+    {
+        if (is_string($value)) {
+            return '"'.$value.'"';
+        }
+        if (is_bool($value)) {
+            return $value ? 'true' : 'false';
+        }
+        if (is_int($value) || is_float($value)) {
+            return gettype($value).' '.$value;
+        }
+        return is_array($value) ? 'an array' : gettype($value);
+    }
+
+    /**
+     * The located class is loadable, a request handler, and buildable without MyAdmin's
+     * container where `HandlerResolver::make()` would build it without one. See the class
+     * docblock ("WHAT THE NATIVE CHECK VERIFIES") for what is checked and why it stops there.
+     *
+     * @param string              $class without a leading backslash
+     * @param mixed               $type  the route type
+     * @param array<string,mixed> $context
+     * @return array<int,Finding>
+     */
+    private function checkHandlerClass($class, $type, array $context)
+    {
+        $loaded = self::loadClass($class);
+        if ($loaded['state'] === 'undeclared') {
+            return [Finding::failure(
+                $this->id(),
+                'native handler class "'.$class.'" is not declared by the file a Composer autoloader here maps it to,'
+                    .' so the router cannot find it and the route answers 500',
+                $context
+            )];
+        }
+        if ($loaded['state'] === 'broken') {
+            return [Finding::failure(
+                $this->id(),
+                'native handler class "'.$class.'" does not compile ('.$loaded['detail'].'), so every request to the'
+                    .' route fails',
+                $context
+            )];
+        }
+        if ($loaded['state'] === 'needs') {
+            $needed = $loaded['detail'];
+            if (strcasecmp($needed, self::HANDLER_INTERFACE) === 0) {
+                return [Finding::notice(
+                    $this->id(),
+                    'native handler class "'.$class.'" needs '.self::HANDLER_INTERFACE.' to load, and that interface'
+                        .' is not installed here (psr/http-server-handler), so the class and its constructor are not checked',
+                    $context
+                )];
+            }
+            if (self::locateClass($needed) === 'missing') {
+                return [Finding::failure(
+                    $this->id(),
+                    'native handler class "'.$class.'" cannot be loaded: it needs "'.$needed.'", which is missing from a'
+                        .' namespace a Composer autoloader here claims, so the route answers 500',
+                    $context
+                )];
+            }
+            return [Finding::notice(
+                $this->id(),
+                'native handler class "'.$class.'" cannot be loaded here: it needs "'.$needed.'", which this'
+                    .' environment does not have (a MyAdmin core class seen from a plugin\'s own CI, say), so whether'
+                    .' it is a request handler is left to an environment that has it',
+                $context
+            )];
+        }
+        if ($loaded['state'] === 'error') {
+            return [Finding::notice(
+                $this->id(),
+                'native handler class "'.$class.'" could not be loaded here ('.$loaded['detail'].'), so whether it is'
+                    .' a request handler is left to an environment where it loads',
+                $context
+            )];
+        }
+        $reflection = new \ReflectionClass($class);
+        // autoloaded when installed; a class that loaded without it cannot implement it
+        if (!interface_exists(self::HANDLER_INTERFACE) || !$reflection->implementsInterface(self::HANDLER_INTERFACE)) {
+            return [Finding::failure(
+                $this->id(),
+                'native handler class "'.$class.'" does not implement '.self::HANDLER_INTERFACE.', so the router'
+                    .' refuses to use it (HandlerResolver::make()) and the route answers 500',
+                $context
+            )];
+        }
+        $blocker = self::constructionBlocker($reflection);
+        if ($blocker === null) {
+            return [];
+        }
+        if (is_string($type) && in_array($type, self::PUBLIC_TYPES, true)) {
+            return [Finding::failure(
+                $this->id(),
+                'native handler class "'.$class.'" cannot be built: '.$blocker.'; the router builds a "'.$type.'"'
+                    .' route\'s handler itself, never from the container (HandlerResolver::make()), so the route'
+                    .' answers 500',
+                $context
+            )];
+        }
+        return [Finding::notice(
+            $this->id(),
+            'native handler class "'.$class.'" cannot be built without MyAdmin\'s container: '.$blocker.'; the router'
+                .' takes it from the container when MyAdmin\'s ContainerFactory defines it, which cannot be seen from'
+                .' here, and otherwise answers 500',
+            $context
+        )];
+    }
+
+    /**
+     * Declares a located class (autoloading it, under a buffer) and reports how that went.
+     *
+     * `loaded` (a class, interface or trait of that name now exists), `undeclared` (the autoload
+     * ran clean and declared nothing of that name), `broken` (a `ParseError`), `needs` (a parent,
+     * interface or trait is not found; `detail` is its name) or `error` (anything else thrown;
+     * `detail` names it). Bytes the file prints are discarded: B-11 reports only what the
+     * requirements handler prints.
+     *
+     * @param string $class without a leading backslash
+     * @return array{state:string,detail:string}
+     */
+    private static function loadClass($class)
+    {
+        $declared = function () use ($class) {
+            return class_exists($class, false) || interface_exists($class, false) || trait_exists($class, false);
+        };
+        if ($declared()) {
+            return ['state' => 'loaded', 'detail' => ''];
+        }
+        $run = TierB15NoOutput::capture(function () use ($class) {
+            class_exists($class);
+        });
+        $error = $run['error'];
+        if ($error === null) {
+            return ['state' => $declared() ? 'loaded' : 'undeclared', 'detail' => ''];
+        }
+        if ($error instanceof \ParseError) {
+            return ['state' => 'broken', 'detail' => 'ParseError: '.$error->getMessage()];
+        }
+        // PHP 8 quotes the name with "", PHP 7.4 with ''
+        if ($error instanceof \Error
+            && preg_match('/^(?:Class|Interface|Trait|Enum) (["\'])\\\\?([^"\']+)\1 not found$/', $error->getMessage(), $m) === 1
+        ) {
+            return ['state' => 'needs', 'detail' => $m[2]];
+        }
+        return ['state' => 'error', 'detail' => get_class($error).': '.$error->getMessage()];
+    }
+
+    /**
+     * Why `HandlerResolver::make()` cannot build the class without its container, or null.
+     *
+     * Mirrors make()'s rules (core include/Http/Kernel/HandlerResolver.php:127-129, :251-280)
+     * minus the container: a class-typed parameter is the container's to fill, so it is not
+     * judged; a default fills any other.
+     *
+     * @param \ReflectionClass $reflection
+     * @return string|null
+     */
+    private static function constructionBlocker(\ReflectionClass $reflection)
+    {
+        if (!$reflection->isInstantiable()) {
+            return 'it is not instantiable (abstract, an interface or trait, or a non-public constructor)';
+        }
+        $constructor = $reflection->getConstructor();
+        if ($constructor === null) {
+            return null;
+        }
+        foreach ($constructor->getParameters() as $parameter) {
+            $type = $parameter->getType();
+            $name = '$'.$parameter->getName();
+            if ($type instanceof \ReflectionNamedType && !$type->isBuiltin()) {
+                if (strcasecmp(ltrim($type->getName(), '\\'), self::DATABASE_INTERFACE) === 0) {
+                    return 'constructor parameter '.$name.' asks for '.self::DATABASE_INTERFACE.', which the router'
+                        .' always refuses (production does not provide it; use get_module_db() or App::db() with'
+                        .' NativeDb inside handle())';
+                }
+                continue;
+            }
+            if ($parameter->isDefaultValueAvailable()) {
+                continue;
+            }
+            return 'constructor parameter '.$name.' '.($type === null ? 'is untyped' : 'has type '.self::typeName($type))
+                .' and no default, so nothing but a container definition can fill it';
+        }
+        return null;
+    }
+
+    /**
+     * A type's name as PHP writes it (`ReflectionType::__toString()` is not on every 7.x).
+     *
+     * @param \ReflectionType $type
+     * @return string
+     */
+    private static function typeName(\ReflectionType $type)
+    {
+        if ($type instanceof \ReflectionNamedType) {
+            return ($type->allowsNull() && $type->getName() !== 'mixed' && $type->getName() !== 'null' ? '?' : '').$type->getName();
+        }
+        return (string)$type;
     }
 
     /**
@@ -817,7 +1278,7 @@ class TierB11RoutesWellFormed implements PluginInspector
      */
     private static function locateClass($class)
     {
-        if (class_exists($class, false) || interface_exists($class, false)) {
+        if (class_exists($class, false) || interface_exists($class, false) || trait_exists($class, false)) {
             return 'found';
         }
         $claimed = false;

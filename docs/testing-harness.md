@@ -306,6 +306,55 @@ class** when the route's handler is a class-name string (a string with a backsla
 > route's `fallback` without it, and a non-shim `legacy` function on `?choice=` is ungated too.
 > So no route, in core or in a plugin, carries a `middleware` option before k8b is deployed.
 
+### 2.12 B-11 checks a native handler class, its source and its options (v2.8.1)
+
+v2.8.0 located a native handler class and stopped there (§2.11: "what B-11 cannot see without
+loading the class is left to core"). B-11 now loads it and checks what core's
+`HandlerResolver::make()` checks before it needs its container (core `plan_psr.md` K8.3a). It
+still never builds or runs the handler: that needs a PSR-7 request and core's kernel, which a
+plugin's environment does not have. A failure names the route (`path`, and `line` in
+`source-scan` mode); for `client`/`client_ajax` the `/admin` twin is judged the same way.
+
+- **Loaded, then judged.** A class located by a Composer autoloader is autoloaded (nothing else
+  is ever loaded, so Composer's include path is never consulted). A missing parent class,
+  interface or trait is a thrown `Error` on PHP 7.4 and later, caught and judged: missing from a
+  namespace an autoloader here claims is a **failure**; anything else (core's `ApiController`,
+  or `Psr\Http\Server\RequestHandlerInterface` itself when psr/http-server-handler is not
+  installed, as in most plugins' CI) is a **notice**. A file that does not declare the class, or
+  does not compile, is a failure; anything else it throws while loading is a notice. What the
+  file prints while loading is discarded. A declaration PHP refuses at compile time (a
+  `handle()` that does not fit the interface, an abstract method left) cannot be caught: it ends
+  the test process, as it would end every request to the route.
+- **A request handler.** The class must implement `Psr\Http\Server\RequestHandlerInterface`
+  (failure otherwise; a class that loads while the interface is not installed cannot).
+- **Buildable.** Instantiable, and every constructor parameter one `make()` fills without its
+  container: a default, or a class type (the container's, not judged here). An untyped,
+  builtin, union or intersection parameter without a default, or one typed
+  `MyAdmin\App\Contracts\DatabaseInterface` (refused even with a default), is a **failure** on a
+  public type (`public`, `public_file`, `public_api`: `make()` never takes a public handler from
+  the container) and a **notice** on any other (MyAdmin's `ContainerFactory` may define the class,
+  which no plugin environment can see). Core's identity and credential rules for public handlers
+  stay core's.
+- **No source file.** A native route given a source file through `add_route_requirement()` is a
+  failure: the Loader would register the file as a requirement named after the class, which
+  nothing loads (`add_handler()` never passes one). `TierB11RecordingLoader` now records each
+  registration's `source`.
+- **Options in MyAdmin's shapes.** Keys only `legacy`, `fallback`, `middleware`, `public` (any
+  other is ignored by core, so a misspelt `middleware` would drop the gate); `legacy` a plain
+  function name; `fallback` a plain function name or a `[Class, method]` pair (core's
+  `RouteTable::hasFallback()`; anything else is no fallback, so the rollback 404s); `middleware` a
+  `[Class => scalar]` map and only on `client`, `admin`, `client_api`, `admin_api`,
+  `client_ajax` (core refuses it elsewhere); `public` a bool. `null` (and `[]` for `middleware`)
+  means "none" and is accepted. Whether a `middleware` class has a factory in core's registry is
+  core's to judge. Each malformed option is one failure.
+- **Mirrored lists.** `NATIVE_TYPES`, `OPT_IN_PUBLIC_TYPES`, `PUBLIC_TYPES` and
+  `ROUTE_OPTIONS_TYPES` copy core (each constant names its core line); the installer's suite
+  pins them and, with a core checkout beside the package or named by `MYADMIN_CORE_DIR`, compares
+  them and the option patterns with core's source. A core change to them needs an installer
+  release first.
+
+No plugin registers a native route at release, so no plugin's verdict changes.
+
 ## 3. Things that will bite you
 
 ### 3.1 Constants are immutable — plan for it up front

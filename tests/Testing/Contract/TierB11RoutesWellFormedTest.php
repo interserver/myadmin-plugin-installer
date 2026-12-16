@@ -36,6 +36,9 @@ class TierB11RoutesWellFormedTest extends TestCase
     /** @var int keeps every fixture class name unique; a collision in one process is fatal */
     private static $seq = 0;
 
+    /** @var \Composer\Autoload\ClassLoader[] fixture autoloaders, unregistered in tearDown() */
+    private $classLoaders = [];
+
     protected function setUp(): void
     {
         $this->root = sys_get_temp_dir().'/tierb11_'.getmypid().'_'.uniqid();
@@ -46,6 +49,10 @@ class TierB11RoutesWellFormedTest extends TestCase
 
     protected function tearDown(): void
     {
+        foreach ($this->classLoaders as $loader) {
+            $loader->unregister();
+        }
+        $this->classLoaders = [];
         $this->rrmdir($this->root);
         TierB11RouteCallScanner::reset();
     }
@@ -151,6 +158,31 @@ class TierB11RoutesWellFormedTest extends TestCase
         return implode(' | ', array_map(function (Finding $finding) {
             return $finding->describe();
         }, $findings));
+    }
+
+    /**
+     * Loads the stand-in for psr/http-server-handler's interface (this package does not install
+     * it). Once loaded it stays for the process; the tests of an environment without it run in
+     * a separate process.
+     */
+    private static function requireHandlerInterface(): void
+    {
+        require_once dirname(__DIR__, 2).'/Support/request-handler-interface-stub.php';
+    }
+
+    /**
+     * PHP declaring a native handler class: implements the PSR-15 interface, never run.
+     *
+     * @param string $name    the class's short name
+     * @param string $members extra members (a constructor, say)
+     * @param string $head    what precedes `class` (`abstract`, `final`)
+     */
+    private static function handlerClass(string $name = 'Handler', string $members = '', string $head = ''): string
+    {
+        self::requireHandlerInterface();
+        return "{$head} class {$name} implements \\Psr\\Http\\Server\\RequestHandlerInterface\n{\n    {$members}\n"
+            ."    public function handle(\\Psr\\Http\\Message\\ServerRequestInterface \$request): \\Psr\\Http\\Message\\ResponseInterface\n"
+            ."    {\n        throw new \\LogicException('a native handler is never run by B-11');\n    }\n}\n";
     }
 
     public function testWellFormedRoutesProduceNoFindings(): void
@@ -751,7 +783,7 @@ class TierB11RoutesWellFormedTest extends TestCase
         $class = $this->makePlugin(
             "        \$loader->add_handler('client', '/k8a_page', Handler::class, ['GET'], ['middleware' => ['Acl' => 'x']]);\n"
             ."        \$loader->add_handler('admin_api', '/admin/apiv2/k8a', '\\\\'.Handler::class, ['GET', 'POST']);",
-            ['after' => 'class Handler {}']
+            ['after' => self::handlerClass()]
         );
 
         $findings = $this->inspect($class);
@@ -767,11 +799,11 @@ class TierB11RoutesWellFormedTest extends TestCase
             [
                 'paramType' => '\\DateTimeImmutable ',
                 'uses' => 'use Some\\Where\\Acl; use Some\\Where\\Else\\Handler as H;',
-                'after' => 'namespace Some\\Where\\Else; class Handler {}',
+                'after' => 'namespace Some\\Where\\Else; '.self::handlerClass(),
             ]
         );
         $namespace = substr($class, 0, -strlen('\\Plugin'));
-        eval('namespace '.$namespace.'\\Handlers; class Page {}');
+        eval('namespace '.$namespace.'\\Handlers; '.self::handlerClass('Page'));
 
         $findings = $this->inspect($class);
 
@@ -889,7 +921,7 @@ class TierB11RoutesWellFormedTest extends TestCase
     {
         $refused = $this->makePlugin(
             "        \$loader->add_handler('public', '/k8a_pub', Handler::class, ['GET']);",
-            ['after' => 'class Handler {}']
+            ['after' => self::handlerClass()]
         );
         $failures = $this->failures($this->inspect($refused));
         $this->assertCount(1, $failures, $this->messages($failures));
@@ -897,7 +929,7 @@ class TierB11RoutesWellFormedTest extends TestCase
 
         $allowed = $this->makePlugin(
             "        \$loader->add_handler('public', '/k8a_pub', Handler::class, ['GET'], ['public' => true]);",
-            ['after' => 'class Handler {}']
+            ['after' => self::handlerClass()]
         );
         $this->assertSame([], $this->inspect($allowed));
     }
@@ -910,7 +942,7 @@ class TierB11RoutesWellFormedTest extends TestCase
         $class = $this->makePlugin(
             "        \$loader->add_handler('public', '/k8a_pub', Handler::class, ['GET'], ['public' => 1]);\n"
             ."        \$loader->add_handler('public_file', '/k8a_file', Handler::class, ['GET'], ['public' => 'yes']);",
-            ['after' => 'class Handler {}']
+            ['after' => self::handlerClass()]
         );
 
         $failures = $this->failures($this->inspect($class));
@@ -924,7 +956,7 @@ class TierB11RoutesWellFormedTest extends TestCase
     {
         $class = $this->makePlugin(
             "        \$loader->add_handler('admin_ajax', '/admin/ajax/k8a', Handler::class, ['GET'], ['public' => true]);",
-            ['after' => 'class Handler {}']
+            ['after' => self::handlerClass()]
         );
 
         $failures = $this->failures($this->inspect($class));
@@ -937,7 +969,7 @@ class TierB11RoutesWellFormedTest extends TestCase
     {
         $dir = $this->root.'/claimed';
         mkdir($dir);
-        file_put_contents($dir.'/Present.php', "<?php\nnamespace K8aClaimed".getmypid().";\nthrow new \\LogicException('never loaded');\n");
+        file_put_contents($dir.'/Present.php', "<?php\nnamespace K8aClaimed".getmypid().";\n".self::handlerClass('Present'));
         $prefix = 'K8aClaimed'.getmypid().'\\';
         $composer = new \Composer\Autoload\ClassLoader();
         $composer->addPsr4($prefix, $dir);
@@ -949,8 +981,8 @@ class TierB11RoutesWellFormedTest extends TestCase
             $this->assertStringContainsString('is not found', $failures[0]->message());
 
             $present = $this->makePlugin("        \$loader->add_handler('client_api', '/apiv2/k8a', '{$prefix}Present', ['GET']);");
-            $this->assertSame([], $this->inspect($present), 'a file the autoloader finds is enough');
-            $this->assertFalse(class_exists($prefix.'Present', false), 'the class is located, never loaded');
+            $this->assertSame([], $this->inspect($present), 'a handler class the autoloader finds');
+            $this->assertTrue(class_exists($prefix.'Present', false), 'the class is located, then loaded to be checked');
         } finally {
             $composer->unregister();
         }
@@ -1187,5 +1219,520 @@ PHP
                 return $token[3];
             }, $resolved)
         );
+    }
+
+    // -------------------------------------------------------------------
+    // K8.3a (core plan_psr.md): a native handler class is checked, not
+    // just located: loadable, a RequestHandlerInterface, buildable without
+    // the container where core builds it without one; source and options
+    // -------------------------------------------------------------------
+
+    /**
+     * Writes class files under a fresh namespace and registers a Composer autoloader that
+     * claims it, so the inspector can locate and load them as it would a plugin's own classes.
+     *
+     * @param array<string,string> $files short class name => PHP after the namespace line
+     * @return string the namespace prefix, with its trailing backslash
+     */
+    private function claimedClasses(array $files): string
+    {
+        $prefix = 'K8cClaimed'.getmypid().'x'.(++self::$seq).'\\';
+        $dir = $this->root.'/claimed'.self::$seq;
+        mkdir($dir, 0777, true);
+        foreach ($files as $name => $php) {
+            file_put_contents($dir.'/'.$name.'.php', "<?php\nnamespace ".rtrim($prefix, '\\').";\n".$php);
+        }
+        $loader = new \Composer\Autoload\ClassLoader();
+        $loader->addPsr4($prefix, $dir);
+        $loader->register(true);
+        $this->classLoaders[] = $loader;
+        return $prefix;
+    }
+
+    /**
+     * @param string $type
+     * @param string $class fully qualified, no leading backslash
+     * @param string $options PHP for add_handler()'s fifth argument
+     * @return Finding[]
+     */
+    private function inspectHandlerRoute(string $type, string $class, string $options = '[]'): array
+    {
+        $plugin = $this->makePlugin(
+            "        \$loader->add_handler('{$type}', '/k8c_route', '".str_replace('\\', '\\\\', $class)."', ['GET'], {$options});"
+        );
+        $findings = $this->inspect($plugin);
+        $route = [];
+        $twin = [];
+        foreach ($findings as $finding) {
+            $path = $finding->context()['path'] ?? null;
+            if ($path === '/admin/k8c_route') {
+                $twin[] = $finding->describe();
+                continue;
+            }
+            $route[] = $finding;
+        }
+        // client and client_ajax also register the /admin twin, which must be judged the same way
+        $this->assertSame(
+            in_array($type, ['client', 'client_ajax'], true)
+                ? str_replace('/k8c_route', '/admin/k8c_route', array_map(function (Finding $f) {
+                    return $f->describe();
+                }, $route))
+                : [],
+            $twin,
+            'the /admin twin'
+        );
+        return $route;
+    }
+
+    /**
+     * The route form core's router.php uses for its pilots, add_route_requirement() with the class
+     * and an empty source, is as valid as add_handler().
+     */
+    public function testANativeHandlerRegisteredThroughAddRouteRequirementWithAnEmptySourceIsValid(): void
+    {
+        $class = $this->makePlugin(
+            "        \$loader->add_route_requirement('public_api', Handler::class, '', '/apiv2/k8c/ping', ['GET']);\n"
+            ."        \$loader->add_route_requirement('client_api', '\\\\'.Handler::class, '', '/apiv2/k8c/{id}/thing', ['GET']);",
+            ['after' => self::handlerClass()]
+        );
+
+        $this->assertSame([], $this->inspect($class), $this->messages($this->inspect($class)));
+    }
+
+    public function testAClassThatIsNotARequestHandlerIsAFailure(): void
+    {
+        $prefix = $this->claimedClasses(['Plain' => 'class Plain {}', 'Mixin' => 'trait Mixin {}']);
+
+        foreach (['Plain', 'Mixin'] as $name) {
+            $failures = $this->failures($this->inspectHandlerRoute('client_api', $prefix.$name));
+            $this->assertCount(1, $failures, $this->messages($failures));
+            $this->assertStringContainsString(
+                '"'.$prefix.$name.'" does not implement Psr\\Http\\Server\\RequestHandlerInterface',
+                $failures[0]->message()
+            );
+            $this->assertSame('/k8c_route', $failures[0]->context()['path'], 'the finding names the route');
+        }
+    }
+
+    /**
+     * @return array<string,array{0:string,1:string}>
+     */
+    public static function handlersMakeCannotBuildWithoutTheContainer(): array
+    {
+        return [
+            'abstract' => ['', 'abstract', 'is not instantiable'],
+            'private constructor' => ['private function __construct() {}', '', 'is not instantiable'],
+            'untyped parameter' => ['public function __construct($x) {}', '', 'parameter $x is untyped and no default'],
+            'builtin parameter' => ['public function __construct(int $x) {}', '', 'parameter $x has type int and no default'],
+            'nullable builtin' => ['public function __construct(?string $x) {}', '', 'parameter $x has type ?string and no default'],
+            'union parameter' => ['public function __construct(int|string $x) {}', '', 'parameter $x has type'],
+            'database interface, even with a default' => [
+                'public function __construct(?\\MyAdmin\\App\\Contracts\\DatabaseInterface $db = null) {}',
+                '',
+                'parameter $db asks for MyAdmin\\App\\Contracts\\DatabaseInterface',
+            ],
+            'after a class-typed one' => ['public function __construct(\\DateTimeInterface $a, $c) {}', '', 'parameter $c is untyped'],
+        ];
+    }
+
+    /**
+     * A public route's handler is built by core's resolver itself, never from the container, so
+     * what the resolver cannot fill is a failure.
+     *
+     * @dataProvider handlersMakeCannotBuildWithoutTheContainer
+     */
+    public function testAPublicHandlerTheResolverCannotBuildIsAFailure(string $members, string $head, string $why): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => self::handlerClass('Handler', $members, $head)]);
+
+        foreach (['public_api' => '[]', 'public' => "['public' => true]", 'public_file' => "['public' => true]"] as $type => $options) {
+            $findings = $this->inspectHandlerRoute($type, $prefix.'Handler', $options);
+            $failures = $this->failures($findings);
+            $this->assertCount(1, $failures, $type.': '.$this->messages($findings));
+            $this->assertStringContainsString('cannot be built: ', $failures[0]->message());
+            $this->assertStringContainsString($why, $failures[0]->message());
+            $this->assertStringContainsString('never from the container', $failures[0]->message());
+        }
+    }
+
+    /**
+     * Any other route's handler may come from MyAdmin's container (how a handler with
+     * dependencies is meant to be built), which no plugin environment can see: a notice.
+     *
+     * @dataProvider handlersMakeCannotBuildWithoutTheContainer
+     */
+    public function testANonPublicHandlerTheResolverCannotBuildAloneIsANotice(string $members, string $head, string $why): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => self::handlerClass('Handler', $members, $head)]);
+
+        foreach (['client', 'admin', 'client_api', 'admin_api', 'client_ajax'] as $type) {
+            $findings = $this->inspectHandlerRoute($type, $prefix.'Handler');
+            $this->assertSame([], $this->failures($findings), $type.': '.$this->messages($findings));
+            $notices = $this->notices($findings);
+            $this->assertCount(1, $notices, $type.': '.$this->messages($findings));
+            $this->assertStringContainsString('cannot be built without MyAdmin\'s container: ', $notices[0]->message());
+            $this->assertStringContainsString($why, $notices[0]->message());
+        }
+    }
+
+    public function testAHandlerTheResolverCanBuildIsValidOnEveryType(): void
+    {
+        $prefix = $this->claimedClasses([
+            'Plain' => self::handlerClass('Plain'),
+            'Seamed' => self::handlerClass(
+                'Seamed',
+                'public function __construct(\\DateTimeInterface $clock, ?\\Closure $seam = null, int $limit = 5, $raw = null, int|string $u = 1) {}'
+            ),
+            'Base' => self::handlerClass('Base'),
+            'Child' => 'final class Child extends Base {}',
+        ]);
+
+        foreach (['Plain', 'Seamed', 'Child'] as $name) {
+            foreach (['public_api' => '[]', 'public' => "['public' => true]", 'client' => '[]', 'admin_api' => '[]'] as $type => $options) {
+                $findings = $this->inspectHandlerRoute($type, $prefix.$name, $options);
+                $this->assertSame([], $findings, $name.' on '.$type.': '.$this->messages($findings));
+            }
+        }
+    }
+
+    /**
+     * @return array<string,array{0:string}>
+     */
+    public static function refusedNativeTypes(): array
+    {
+        return ['admin_ajax' => ['admin_ajax'], 'public_ajax' => ['public_ajax']];
+    }
+
+    /**
+     * @dataProvider refusedNativeTypes
+     */
+    public function testARefusedTypeIsAFailureEvenWithAGoodHandler(string $type): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => self::handlerClass()]);
+
+        $failures = $this->failures($this->inspectHandlerRoute($type, $prefix.'Handler', "['public' => true]"));
+
+        $this->assertCount(1, $failures, $this->messages($failures));
+        $this->assertStringContainsString('route type "'.$type.'" may not have a native handler;', $failures[0]->message());
+    }
+
+    public function testAParentMissingFromAClaimedNamespaceIsAFailure(): void
+    {
+        $prefix = $this->claimedClasses(['Child' => 'class Child extends Absent {}']);
+
+        $failures = $this->failures($this->inspectHandlerRoute('client_api', $prefix.'Child'));
+
+        $this->assertCount(1, $failures, $this->messages($failures));
+        $this->assertStringContainsString('it needs "'.$prefix.'Absent", which is missing from a namespace', $failures[0]->message());
+    }
+
+    /**
+     * A plugin handler extending a core base class (`MyAdmin\Http\Api\ApiController`) cannot be
+     * loaded in the plugin's own CI: an environment gap, never a failure.
+     */
+    public function testAParentNothingHereClaimsIsOnlyANotice(): void
+    {
+        $prefix = $this->claimedClasses(['Child' => 'final class Child extends \\K8cNobodyClaims\\Http\\Api\\ApiController {}']);
+
+        $findings = $this->inspectHandlerRoute('client_api', $prefix.'Child');
+
+        $this->assertSame([], $this->failures($findings), $this->messages($findings));
+        $notices = $this->notices($findings);
+        $this->assertCount(1, $notices);
+        $this->assertStringContainsString('it needs "K8cNobodyClaims\\Http\\Api\\ApiController", which this environment does not have', $notices[0]->message());
+        $this->assertFalse(class_exists($prefix.'Child', false));
+    }
+
+    public function testAFileThatDoesNotDeclareTheClassIsAFailure(): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => self::handlerClass('Other')]);
+
+        $failures = $this->failures($this->inspectHandlerRoute('client_api', $prefix.'Handler'));
+
+        $this->assertCount(1, $failures, $this->messages($failures));
+        $this->assertStringContainsString('is not declared by the file a Composer autoloader here maps it to', $failures[0]->message());
+    }
+
+    public function testAFileThatDoesNotCompileIsAFailure(): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => 'class Handler {']);
+
+        $failures = $this->failures($this->inspectHandlerRoute('client_api', $prefix.'Handler'));
+
+        $this->assertCount(1, $failures, $this->messages($failures));
+        $this->assertStringContainsString('does not compile (ParseError: ', $failures[0]->message());
+    }
+
+    /**
+     * Anything else the file throws while it loads (here at its top level) cannot be pinned on
+     * the class from here: a notice, and what it printed is not B-11's to report.
+     */
+    public function testAFileThatThrowsWhileLoadingIsANotice(): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => "echo 'loaded';\nthrow new \\RuntimeException('needs a core constant');\n"]);
+
+        $findings = $this->inspectHandlerRoute('client_api', $prefix.'Handler');
+
+        $this->assertSame([], $this->failures($findings), $this->messages($findings));
+        $notices = $this->notices($findings);
+        $this->assertCount(1, $notices);
+        $this->assertStringContainsString('could not be loaded here (RuntimeException: needs a core constant)', $notices[0]->message());
+    }
+
+    /**
+     * Without psr/http-server-handler (this package's own environment, and most plugins'), a
+     * handler that implements the interface cannot be loaded: a notice. A class that does load
+     * there cannot implement it: a failure. Run apart, because the other tests load a stand-in.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testWithoutTheInterfaceInstalledAHandlerIsANoticeAndAPlainClassAFailure(): void
+    {
+        $this->assertFalse(interface_exists('Psr\\Http\\Server\\RequestHandlerInterface'), 'this process must not have it');
+        $prefix = $this->claimedClasses([
+            'Handler' => 'final class Handler implements \\Psr\\Http\\Server\\RequestHandlerInterface {}',
+            'Plain' => 'final class Plain {}',
+        ]);
+
+        $handler = $this->inspectHandlerRoute('client_api', $prefix.'Handler');
+        $this->assertSame([], $this->failures($handler), $this->messages($handler));
+        $this->assertCount(1, $this->notices($handler));
+        $this->assertStringContainsString(
+            'needs Psr\\Http\\Server\\RequestHandlerInterface to load, and that interface is not installed here',
+            $this->notices($handler)[0]->message()
+        );
+
+        $plain = $this->failures($this->inspectHandlerRoute('client_api', $prefix.'Plain'));
+        $this->assertCount(1, $plain, $this->messages($plain));
+        $this->assertStringContainsString('does not implement Psr\\Http\\Server\\RequestHandlerInterface', $plain[0]->message());
+    }
+
+    // --- source -------------------------------------------------------------
+
+    public function testANativeHandlerWithASourceFileIsAFailureInBothModes(): void
+    {
+        $body = "        \$loader->add_route_requirement('client_api', Handler::class, '/src/handler.php', '/apiv2/k8c', ['GET']);\n"
+            ."        \$loader->add_route_requirement('client', 'legacy_page', '/src/legacy_page.php', '/legacy_page', ['GET']);";
+
+        foreach (['execute' => [], 'source-scan' => ['paramType' => '\\DateTimeImmutable ']] as $mode => $options) {
+            $class = $this->makePlugin($body, $options + ['after' => self::handlerClass()]);
+            $failures = $this->failures($this->inspect($class));
+            $this->assertCount(1, $failures, $mode.': '.$this->messages($failures));
+            $this->assertStringContainsString('also gives the source file "/src/handler.php"', $failures[0]->message());
+            $this->assertSame('/apiv2/k8c', $failures[0]->context()['path']);
+            $this->assertSame($mode, $failures[0]->context()['mode']);
+        }
+    }
+
+    public function testTheRecordingLoaderKeepsEachRegistrationsSource(): void
+    {
+        $loader = new TierB11RecordingLoader();
+
+        $loader->add_page_requirement('thing', '/src/thing.php');
+        $loader->add_handler('client_api', '/apiv2/thing', 'Vendor\\Thing', ['GET'], ['middleware' => ['A' => 'b']]);
+        $loader->add_route_requirement('client_api', 'Vendor\\Other', '/src/other.php', '/apiv2/other', ['GET']);
+        $loader->add_route_requirement('client', ['Vendor\\Pair', 'METHOD'], 'x.php');
+
+        $this->assertSame(
+            ['/src/thing.php', '/src/thing.php', '', '/src/other.php', 'x.php'],
+            array_column($loader->registrations(), 'source')
+        );
+        $this->assertSame(
+            [null, null, ['middleware' => ['A' => 'b']], null, null],
+            array_column($loader->registrations(), 'options'),
+            'add_handler() is still recorded with the options it stored'
+        );
+        $this->assertSame(['thing' => '/src/thing.php', 'Vendor\\Other' => '/src/other.php'], $loader->get_requirements());
+    }
+
+    /**
+     * Legacy routes keep every check they had: a source file (or none) is theirs to give.
+     */
+    public function testALegacyRouteWithASourceFileIsNotJudgedByTheNativeChecks(): void
+    {
+        $class = $this->makePlugin(
+            "        \$loader->add_route_requirement('client', 'legacy_page', '/src/legacy_page.php', '/legacy_page', ['GET']);\n"
+            ."        \$loader->add_route_requirement('client_api', ['Vendor\\\\Api', 'METHOD'], '', '/apiv2/legacy', ['GET', 'POST']);\n"
+            ."        \$loader->add_route_requirement('client_ajax', 'legacy_ajax', '', '/ajax/legacy_ajax', ['POST']);"
+        );
+
+        $this->assertSame([], $this->inspect($class));
+    }
+
+    // --- options ------------------------------------------------------------
+
+    /**
+     * @return array<string,array{0:string,1:string}>
+     */
+    public static function wellFormedOptions(): array
+    {
+        return [
+            'none' => ['client_api', '[]'],
+            'derived legacy' => ['client', '[]'],
+            'legacy named' => ['admin', "['legacy' => 'old_page']"],
+            'legacy null' => ['client', "['legacy' => null]"],
+            'fallback function' => ['client_api', "['fallback' => 'old_api']"],
+            'fallback pair' => ['admin_api', "['fallback' => ['\\\\MyAdmin\\\\Api\\\\Old', 'METHOD']]"],
+            'fallback pair, no backslash' => ['client_api', "['fallback' => ['Vendor\\\\Old', 'get']]"],
+            'fallback null' => ['client_api', "['fallback' => null]"],
+            'middleware map' => ['client_ajax', "['middleware' => ['\\\\MyAdmin\\\\Http\\\\Middleware\\\\RequireAclMiddleware' => 'system_config']]"],
+            'middleware short class' => ['admin', "['middleware' => ['RequireAcl' => 'x', 'B' => 3]]"],
+            'middleware empty' => ['public_api', "['middleware' => []]"],
+            'middleware null' => ['public_api', "['middleware' => null]"],
+            'public true' => ['public', "['public' => true]"],
+            'public false on a non-public type' => ['client_api', "['public' => false]"],
+            'all four' => ['client', "['legacy' => 'p', 'fallback' => 'p', 'middleware' => ['A\\\\B' => 'acl'], 'public' => false]"],
+        ];
+    }
+
+    /**
+     * @dataProvider wellFormedOptions
+     */
+    public function testWellFormedOptionsAreAccepted(string $type, string $options): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => self::handlerClass()]);
+
+        $findings = $this->inspectHandlerRoute($type, $prefix.'Handler', $options);
+
+        $this->assertSame([], $findings, $this->messages($findings));
+    }
+
+    /**
+     * @return array<string,array{0:string,1:string,2:string}>
+     */
+    public static function malformedOptions(): array
+    {
+        return [
+            'misspelt key' => ['client', "['middelware' => ['A' => 'b']]", 'option "middelware" is not one MyAdmin reads'],
+            'list instead of map' => ['client', "[['RequireAcl' => 'x']]", 'option #0 is not one MyAdmin reads'],
+            'legacy not a name' => ['admin', "['legacy' => 'old-page']", '"legacy" must name the page function'],
+            'legacy not a string' => ['admin', "['legacy' => 5]", 'not integer 5'],
+            'legacy empty' => ['client', "['legacy' => '']", '"legacy" must name the page function'],
+            'legacy with a trailing newline' => ['admin', "['legacy' => \"old\\n\"]", '"legacy" must name the page function'],
+            'fallback with a trailing newline' => ['client_api', "['fallback' => \"old\\n\"]", '"fallback" must be a legacy handler'],
+            'fallback namespaced function' => ['client_api', "['fallback' => 'Vendor\\\\old_api']", '"fallback" must be a legacy handler'],
+            'fallback Class::method' => ['client_api', "['fallback' => 'Old::get']", '"fallback" must be a legacy handler'],
+            'fallback one element' => ['client_api', "['fallback' => ['Old']]", 'not an array'],
+            'fallback three elements' => ['client_api', "['fallback' => ['Old', 'get', 'x']]", '"fallback" must be a legacy handler'],
+            'fallback keyed pair' => ['client_api', "['fallback' => ['c' => 'Old', 'm' => 'get']]", '"fallback" must be a legacy handler'],
+            'fallback false' => ['client_api', "['fallback' => false]", 'not false'],
+            'fallback empty' => ['client_api', "['fallback' => '']", 'not ""'],
+            'middleware a string' => ['client', "['middleware' => 'RequireAcl']", 'but it is "RequireAcl"'],
+            'middleware false' => ['client', "['middleware' => false]", 'but it is false'],
+            'middleware a list' => ['client', "['middleware' => ['RequireAcl']]", 'but entry #0 names no class'],
+            'middleware key not a class' => ['client', "['middleware' => ['require-acl' => 'x']]", 'but entry "require-acl" names no class'],
+            'middleware argument not scalar' => ['admin_api', "['middleware' => ['RequireAcl' => ['x']]]", 'but the argument of RequireAcl is an array'],
+            'middleware on public_api' => ['public_api', "['middleware' => ['RequireAcl' => 'x']]", 'a "public_api" route may not carry "middleware"'],
+            'middleware on public' => ['public', "['public' => true, 'middleware' => ['RequireAcl' => 'x']]", 'a "public" route may not carry "middleware"'],
+            'public a string on a non-public type' => ['client_api', "['public' => 'yes']", '"public" must be true or false, not "yes"'],
+        ];
+    }
+
+    /**
+     * Each malformed option is one failure naming the route; the route is otherwise valid.
+     *
+     * @dataProvider malformedOptions
+     */
+    public function testMalformedOptionsAreAFailure(string $type, string $options, string $expected): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => self::handlerClass()]);
+
+        $findings = $this->inspectHandlerRoute($type, $prefix.'Handler', $options);
+
+        $this->assertCount(1, $findings, $this->messages($findings));
+        $this->assertTrue($findings[0]->isFailure());
+        $this->assertStringStartsWith('route option ', $findings[0]->message());
+        $this->assertStringContainsString($expected, $findings[0]->message());
+        $this->assertSame('/k8c_route', $findings[0]->context()['path']);
+    }
+
+    /**
+     * On an opt-in public type a public option that is not exactly true is the route-type
+     * failure already; it is not reported a second time as a malformed option.
+     */
+    public function testANonBooleanPublicOptionOnAPublicTypeIsReportedOnce(): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => self::handlerClass()]);
+
+        $failures = $this->failures($this->inspectHandlerRoute('public_file', $prefix.'Handler', "['public' => 'yes']"));
+
+        $this->assertCount(1, $failures, $this->messages($failures));
+        $this->assertStringContainsString('"public_file" may not have a native handler unless', $failures[0]->message());
+    }
+
+    public function testEveryMalformedOptionOfARouteIsReported(): void
+    {
+        $prefix = $this->claimedClasses(['Handler' => self::handlerClass()]);
+
+        $failures = $this->failures($this->inspectHandlerRoute(
+            'public_api',
+            $prefix.'Handler',
+            "['legacy' => 'a b', 'fallback' => 'A\\\\b', 'middleware' => 'x', 'extra' => 1, 'public' => 1]"
+        ));
+
+        $this->assertCount(6, $failures, $this->messages($failures));
+    }
+
+    // --- the mirrored core lists -------------------------------------------
+
+    /**
+     * The lists B-11 mirrors from MyAdmin core, pinned: a change here must be a deliberate
+     * edit, made with the core change it follows (and released before a plugin relies on it).
+     */
+    public function testTheMirroredCoreListsArePinned(): void
+    {
+        $this->assertSame(['client', 'admin', 'client_api', 'admin_api', 'public_api', 'client_ajax'], TierB11RoutesWellFormed::NATIVE_TYPES);
+        $this->assertSame(['public', 'public_file'], TierB11RoutesWellFormed::OPT_IN_PUBLIC_TYPES);
+        $this->assertSame(['public', 'public_file', 'public_api'], TierB11RoutesWellFormed::PUBLIC_TYPES);
+        $this->assertSame(['client_api', 'admin_api', 'client', 'admin', 'client_ajax'], TierB11RoutesWellFormed::ROUTE_OPTIONS_TYPES);
+        $this->assertSame(['legacy', 'fallback', 'middleware', 'public'], TierB11RoutesWellFormed::ROUTE_OPTIONS);
+        $this->assertSame('Psr\\Http\\Server\\RequestHandlerInterface', TierB11RoutesWellFormed::HANDLER_INTERFACE);
+        $this->assertSame('MyAdmin\\App\\Contracts\\DatabaseInterface', TierB11RoutesWellFormed::DATABASE_INTERFACE);
+        $this->assertSame([], array_diff(TierB11RoutesWellFormed::NATIVE_TYPES, TierB11RoutesWellFormed::VALID_TYPES));
+        $this->assertSame([], array_diff(TierB11RoutesWellFormed::ROUTE_OPTIONS_TYPES, TierB11RoutesWellFormed::NATIVE_TYPES));
+    }
+
+    /**
+     * When a MyAdmin core checkout is at hand (this package installed in its vendor/, or named
+     * by MYADMIN_CORE_DIR), the mirrored lists and patterns equal core's source text. Without
+     * one only the pin above runs: no skip, since a standalone clone is the normal case.
+     */
+    public function testTheMirroredCoreListsMatchACoreCheckoutWhenOneIsAtHand(): void
+    {
+        $core = getenv('MYADMIN_CORE_DIR');
+        if (!is_string($core) || $core === '') {
+            $core = dirname(__DIR__, 6);
+        }
+        $file = function (string $relative) use ($core): ?string {
+            $path = rtrim($core, '/').'/include/'.$relative;
+            return is_file($path) ? (string)file_get_contents($path) : null;
+        };
+        $resolver = $file('Http/Kernel/HandlerResolver.php');
+        if ($resolver === null) {
+            $this->assertNull($resolver, 'no core checkout at hand; the pin above stands alone');
+            return;
+        }
+        $list = function (?string $source, string $const): array {
+            $this->assertNotNull($source);
+            $this->assertSame(1, preg_match('/const\s+'.$const.'\s*=\s*\[([^\]]*)\]/', (string)$source, $m), $const);
+            preg_match_all("/'([^']*)'/", $m[1], $items);
+            return $items[1];
+        };
+        // the value of a single-quoted PHP string constant, read from source text
+        $pattern = function (?string $source, string $const): string {
+            $this->assertSame(1, preg_match("/const\\s+{$const}\\s*=\\s*'((?:[^'\\\\]|\\\\.)*)'/", (string)$source, $m), $const);
+            return strtr($m[1], ['\\\\' => '\\', "\\'" => "'"]);
+        };
+        $this->assertSame($list($resolver, 'NATIVE_TYPES'), TierB11RoutesWellFormed::NATIVE_TYPES);
+        $this->assertSame($list($resolver, 'OPT_IN_PUBLIC_TYPES'), TierB11RoutesWellFormed::OPT_IN_PUBLIC_TYPES);
+        $this->assertStringContainsString('use '.TierB11RoutesWellFormed::DATABASE_INTERFACE.';', $resolver);
+        $this->assertStringContainsString('use '.TierB11RoutesWellFormed::HANDLER_INTERFACE.';', $resolver);
+        $this->assertSame($list($file('Http/Legacy/HandlerAttributes.php'), 'PUBLIC_TYPES'), TierB11RoutesWellFormed::PUBLIC_TYPES);
+        $this->assertSame($list($file('Http/Kernel/MiddlewareGroups.php'), 'ROUTE_OPTIONS_TYPES'), TierB11RoutesWellFormed::ROUTE_OPTIONS_TYPES);
+        $table = $file('Http/Kernel/RouteTable.php');
+        $this->assertSame($pattern($table, 'FUNCTION_NAME'), TierB11RoutesWellFormed::FUNCTION_NAME);
+        $this->assertSame($pattern($table, 'METHOD_NAME'), TierB11RoutesWellFormed::FUNCTION_NAME);
+        $this->assertSame($pattern($table, 'CLASS_NAME'), TierB11RoutesWellFormed::OPTION_CLASS_NAME);
     }
 }
