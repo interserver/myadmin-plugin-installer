@@ -325,7 +325,12 @@ plugin's environment does not have. A failure names the route (`path`, and `line
   named in another case than its class is declared is judged by Composer's file lookup alone,
   even when the class is already declared in the process (PHP matches declared names in any
   case): with a claimed namespace and no file for that spelling it is a failure, since a request
-  that has not loaded the class answers 500, whatever B-11 happened to load first. What the
+  that has not loaded the class answers 500, whatever B-11 happened to load first. A name that
+  differs by more than case is a `class_alias()` (it reflects as its target): with a file of its
+  own it is found like any class; without one it is a **notice** (a Composer "files" autoload
+  declares the alias on every request, a `class_alias()` in the target's own file only once the
+  target has loaded, and B-11 cannot tell which), and the target is still checked. An alias not
+  declared yet is simply not found. What the
   file prints while loading is discarded. A declaration PHP refuses at compile time (a
   `handle()` that does not fit the interface, an abstract method left) cannot be caught: it ends
   the test process, as it would end every request to the route.

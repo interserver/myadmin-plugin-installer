@@ -151,7 +151,9 @@ use ReflectionMethod;
  *    (only when located: never through Composer's include path). A name already declared here
  *    in another case (PHP's class table ignores case) is located by `findFile()` alone, as a
  *    production request that has not loaded it would be, so the verdict does not depend on
- *    what loaded first. Loading runs no plugin
+ *    what loaded first. A declared name that differs by more than case is a `class_alias()`:
+ *    found when it has a file of its own, otherwise a NOTICE (where the alias is declared
+ *    decides whether a request has it), and its target is checked either way. Loading runs no plugin
  *    method; it declares the class. A missing parent class or interface is a thrown `Error`
  *    on PHP 7.4+ (`zend_do_link_class()` fetches with `ZEND_FETCH_CLASS_EXCEPTION`), which is
  *    caught and judged: missing from a namespace an autoloader here claims is the plugin's
@@ -1010,6 +1012,19 @@ class TierB11RoutesWellFormed implements PluginInspector
                 $context
             );
         } else {
+            if ($located === 'aliased') {
+                $findings[] = Finding::notice(
+                    $this->id(),
+                    'native handler class "'.$class.'" is declared here only as an alias of "'
+                        .(new \ReflectionClass($class))->getName().'" (class_alias()), and no Composer autoloader has a'
+                        .' file for that name: a request has the alias only if something declares it before the router'
+                        .' looks the class up (a Composer "files" autoload does, on every request; a class_alias() in'
+                        .' the target\'s own file does only once the target has loaded, so a request to this route alone'
+                        .' answers 500). Give the alias a file of its own, or register the route under the target\'s name.'
+                        .' The target is checked below',
+                    $context
+                );
+            }
             $findings = array_merge($findings, $this->checkHandlerClass($class, $type, $context));
         }
         return $findings;
@@ -1648,7 +1663,10 @@ class TierB11RoutesWellFormed implements PluginInspector
      * or PSR-0 prefix, never a fallback directory) and still has no file; `miscased` the same,
      * for a name declared here in another case (PHP matches declared names case-insensitively,
      * so only an earlier load in this process makes it resolve; a production request that has
-     * not loaded it finds no file); `unknown` otherwise. A declared name in another case is
+     * not loaded it finds no file); `aliased` for a name declared here only as a `class_alias()`
+     * of another class, with no file of its own (whether a production request has the alias
+     * depends on where it is declared: a Composer "files" autoload declares it on every request,
+     * the target's own file only once the target has loaded); `unknown` otherwise. A declared name in another case is
      * judged by the file lookup alone, so the verdict does not depend on what loaded first.
      *
      * @param string $class without a leading backslash
@@ -1657,13 +1675,20 @@ class TierB11RoutesWellFormed implements PluginInspector
     private static function locateClass($class)
     {
         $miscased = false;
+        $alias = false;
         if (class_exists($class, false) || interface_exists($class, false) || trait_exists($class, false)) {
             // declared names match case-insensitively, Composer's file lookup does not: a request that
             // has not declared the class already finds it only under the spelling its file has
-            if ((new \ReflectionClass($class))->getName() === $class) {
+            $declared = (new \ReflectionClass($class))->getName();
+            if ($declared === $class) {
                 return 'found';
             }
-            $miscased = true;
+            // the same name in another case, or a class_alias() (which reflects as its target)
+            if (strcasecmp($declared, $class) === 0) {
+                $miscased = true;
+            } else {
+                $alias = true;
+            }
         }
         $claimed = false;
         foreach (spl_autoload_functions() ?: [] as $autoloader) {
@@ -1679,6 +1704,9 @@ class TierB11RoutesWellFormed implements PluginInspector
                     $claimed = true;
                 }
             }
+        }
+        if ($alias) {
+            return 'aliased';
         }
         if (!$claimed) {
             return 'unknown';

@@ -1539,6 +1539,9 @@ PHP
             'Throws' => self::handlerClass('Throws', 'public function __construct(?Boom $b = null) {}'),
             'CoreType' => self::handlerClass('CoreType', 'public function __construct(?NeedsCore $n = null, ?NeedsCore $m = null) {}'),
             'ThrowsBare' => self::handlerClass('ThrowsBare', 'public function __construct(Boom $b) {}'),
+            // a union member gets only the public identity checks (the DatabaseInterface check is for a
+            // named type), so on a public route only that path can record the notice
+            'UnionBoom' => self::handlerClass('UnionBoom', 'public function __construct(Boom|int $b = 0) {}'),
         ]);
 
         foreach (['public_api' => '[]', 'public' => "['public' => true]", 'client' => '[]', 'client_api' => '[]', 'admin_api' => '[]'] as $type => $options) {
@@ -1559,6 +1562,15 @@ PHP
             $this->assertCount(1, $bare, $type.': '.$this->messages($bare));
             $this->assertTrue($bare[0]->isFailure());
             $this->assertStringContainsString('parameter $b has type '.$prefix.'Boom and no default', $bare[0]->message());
+            $union = $this->inspectHandlerRoute($type, $prefix.'UnionBoom', $options);
+            if (in_array($type, ['public_api', 'public'], true)) {
+                $this->assertSame([], $this->failures($union), $type.': '.$this->messages($union));
+                $this->assertCount(1, $union, $type.': '.$this->messages($union));
+                $this->assertStringContainsString('constructor parameter $b has type '.$prefix.'Boom, whose file throws while loading here', $union[0]->message());
+            } else {
+                // no check autoloads a union member off the public types (core builds it with its default)
+                $this->assertSame([], $union, $type.': '.$this->messages($union));
+            }
         }
     }
 
@@ -1754,6 +1766,82 @@ PHP
         $this->assertSame([], $this->failures($unclaimed), $this->messages($unclaimed));
         $this->assertCount(1, $unclaimed, $this->messages($unclaimed));
         $this->assertStringContainsString('cannot be looked up here: no Composer autoloader in this environment claims its namespace', $unclaimed[0]->message());
+    }
+
+    /**
+     * A class_alias() reflects as its target, so it is not a case difference. With a file of its own
+     * the alias is found as any class is. Without one, a request has the alias only if something
+     * declared it first: a Composer "files" autoload does on every request (core builds the route),
+     * a class_alias() in the target's own file only once the target has loaded (a request to the
+     * route alone answers 500). B-11 cannot tell the two apart, so an alias it finds declared is a
+     * notice, never a silent pass, and its target is still checked; one not declared yet is not
+     * found at all.
+     */
+    public function testAHandlerNamedByAClassAliasIsANoticeUnlessItHasAFile(): void
+    {
+        // eager, as a Composer "files" autoload declares it before any route is looked up
+        $eager = $this->claimedClasses([
+            'NewReport' => self::handlerClass('NewReport'),
+            'NotAHandler' => 'final class NotAHandler {}',
+        ]);
+        class_alias($eager.'NewReport', $eager.'OldReport');
+        class_alias($eager.'NotAHandler', $eager.'OldPlain');
+        foreach (['client_api' => '[]', 'client' => '[]', 'public_api' => '[]'] as $type => $options) {
+            $findings = $this->inspectHandlerRoute($type, $eager.'OldReport', $options);
+            $this->assertSame([], $this->failures($findings), $type.': '.$this->messages($findings));
+            $this->assertCount(1, $findings, $type.': '.$this->messages($findings));
+            $this->assertStringContainsString(
+                'native handler class "'.$eager.'OldReport" is declared here only as an alias of "'.$eager.'NewReport" (class_alias())',
+                $findings[0]->message()
+            );
+            $this->assertStringNotContainsString('in a different case', $findings[0]->message());
+            $plain = $this->inspectHandlerRoute($type, $eager.'OldPlain', $options);
+            $this->assertCount(1, $this->notices($plain), $type.': '.$this->messages($plain));
+            $this->assertCount(1, $this->failures($plain), $type.': the target is still checked: '.$this->messages($plain));
+            $this->assertStringContainsString('does not implement Psr\\Http\\Server\\RequestHandlerInterface', $this->failures($plain)[0]->message());
+        }
+
+        // an alias in a namespace no autoloader claims is still named as an alias, not left unknown
+        $unclaimed = 'K8cUnclaimedAlias'.getmypid().'x'.spl_object_id($this).'\\OldReport';
+        class_alias($eager.'NewReport', $unclaimed);
+        $findings = $this->inspectHandlerRoute('client_api', $unclaimed);
+        $this->assertCount(1, $findings, $this->messages($findings));
+        $this->assertFalse($findings[0]->isFailure());
+        $this->assertStringContainsString('is declared here only as an alias of "'.$eager.'NewReport"', $findings[0]->message());
+
+        // lazy, declared in the target's own file: before the target loads the alias is not there
+        // (not found, a failure); once it is, the alias is a notice, never a silent pass
+        foreach (['alias first', 'target first'] as $order) {
+            $lazy = $this->claimedClasses([
+                'NewThing' => self::handlerClass('NewThing')."class_alias(NewThing::class, __NAMESPACE__.'\\\\OldThing');\n",
+            ]);
+            $old = str_replace('\\', '\\\\', $lazy.'OldThing');
+            $new = str_replace('\\', '\\\\', $lazy.'NewThing');
+            $calls = $order === 'alias first' ? [$old, $new] : [$new, $old];
+            $plugin = $this->makePlugin(
+                "        \$loader->add_handler('client_api', '/k8c_lazy_one', '{$calls[0]}', ['GET']);\n"
+                ."        \$loader->add_handler('client_api', '/k8c_lazy_two', '{$calls[1]}', ['GET']);"
+            );
+            $findings = $this->inspect($plugin);
+            $this->assertCount(1, $findings, $order.': '.$this->messages($findings));
+            $this->assertSame($lazy.'OldThing', $findings[0]->context()['handler'], $order);
+            if ($order === 'alias first') {
+                $this->assertTrue($findings[0]->isFailure(), $order);
+                $this->assertStringContainsString('is not found: a Composer autoloader here claims its namespace', $findings[0]->message());
+            } else {
+                $this->assertFalse($findings[0]->isFailure(), $order);
+                $this->assertStringContainsString('is declared here only as an alias of "'.$lazy.'NewThing"', $findings[0]->message());
+            }
+        }
+
+        // an alias with a file of its own is found like any class, whatever loaded first
+        $filed = $this->claimedClasses([
+            'NewFiled' => self::handlerClass('NewFiled'),
+            'OldFiled' => "class_alias(NewFiled::class, __NAMESPACE__.'\\\\OldFiled');",
+        ]);
+        $this->assertSame([], $this->inspectHandlerRoute('client_api', $filed.'OldFiled'));
+        $this->assertTrue(class_exists($filed.'OldFiled', false));
+        $this->assertSame([], $this->inspectHandlerRoute('public_api', $filed.'OldFiled'));
     }
 
     public function testAFileThatDoesNotDeclareTheClassIsAFailure(): void
