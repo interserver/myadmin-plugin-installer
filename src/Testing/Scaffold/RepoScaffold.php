@@ -345,8 +345,9 @@ class RepoScaffold
      * harness, and the exact command to fix it if not.
      *
      * The harness ships inside this package, so a plugin cannot extend PluginContractTestCase
-     * without it. `^2.1` is the first constraint that has it; `dev-master` predates the
-     * release and resolves differently for every developer.
+     * without it. 2.1.0 is the first release that has it, so a constraint is correct when
+     * the lowest version it allows is 2.1.0 or later (`^2.1`, `2.8.0`, `>=2.1`, `^3.0`);
+     * `dev-master` predates the release and resolves differently for every developer.
      *
      * @return string|null null when the requirement is already correct
      */
@@ -358,15 +359,38 @@ class RepoScaffold
             if ($constraint === null) {
                 continue;
             }
-            if (strpos($constraint, '2.1') !== false || strpos($constraint, '^2.') === 0) {
+            if (self::constraintCarriesHarness($constraint)) {
                 return null;
             }
-            return 'this package requires '.$self.':'.$constraint.', which predates the harness. Run:'
+            return 'this package requires '.$self.':'.$constraint.', which allows versions that predate the harness. Run:'
                 ."\n    composer require ".$self.':^2.1';
         }
 
         return 'this package does not require '.$self.' at all, so the harness base classes will not'
             ." autoload. Run:\n    composer require ".$self.':^2.1';
+    }
+
+    /**
+     * Whether every version a Composer constraint allows is 2.1.0 or later.
+     *
+     * Uses Composer's own parser (loaded whenever this runs, since its only caller is the
+     * myadmin:scaffold-tests Composer command; a dev dependency under test): the lower bound
+     * of `^2.1` is 2.1.0.0-dev, of `2.8.0` 2.8.0.0, of `^1.0 || ^2.1` 1.0.0.0-dev, and of
+     * `*` or a branch such as `dev-master` 0.0.0.0-dev. A constraint the parser refuses is
+     * reported, never trusted.
+     *
+     * @param string $constraint
+     * @return bool
+     */
+    private static function constraintCarriesHarness($constraint)
+    {
+        try {
+            $lower = (new \Composer\Semver\VersionParser())->parseConstraints($constraint)->getLowerBound();
+        } catch (\UnexpectedValueException $e) {
+            return false;
+        }
+        // inclusive or not, a lower bound of 2.1.0.0-dev admits nothing before 2.1.0
+        return version_compare($lower->getVersion(), '2.1.0.0-dev', '>=');
     }
 
     /**

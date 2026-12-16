@@ -311,8 +311,52 @@ class RepoScaffoldTest extends TestCase
             'require' => ['php' => '>=8.2', 'detain/myadmin-plugin-installer' => 'dev-master'],
         ]);
 
-        $this->assertStringContainsString('predates the harness', (string)$scaffold->installerRequirementAdvice());
+        $this->assertStringContainsString('predate the harness', (string)$scaffold->installerRequirementAdvice());
         $this->assertStringContainsString('composer require', (string)$scaffold->installerRequirementAdvice());
+    }
+
+    /**
+     * The check reads the constraint's lowest allowed version: an exact release at or after
+     * 2.1.0 is correct (2.8.0 used to be called out because the string held no "2.1"), and a
+     * constraint that still allows a pre-harness release is not (1.2.1 used to pass because
+     * it did).
+     *
+     * @dataProvider installerConstraints
+     */
+    public function testTheConstraintsLowestVersionDecides(string $constraint, bool $correct): void
+    {
+        $scaffold = $this->scaffold([
+            'require' => ['php' => '>=8.2', 'detain/myadmin-plugin-installer' => $constraint],
+        ]);
+
+        if ($correct) {
+            $this->assertNull($scaffold->installerRequirementAdvice(), $constraint);
+        } else {
+            $this->assertStringContainsString('predate the harness', (string)$scaffold->installerRequirementAdvice(), $constraint);
+        }
+    }
+
+    public static function installerConstraints(): array
+    {
+        return [
+            '^2.1' => ['^2.1', true],
+            '2.8.0' => ['2.8.0', true],
+            'v2.8.0' => ['v2.8.0', true],
+            '2.10.0' => ['2.10.0', true],
+            '>=2.1' => ['>=2.1', true],
+            '~2.8' => ['~2.8', true],
+            '^3.0' => ['^3.0', true],
+            '^2.1 || ^3.0' => ['^2.1 || ^3.0', true],
+            '>2.1.0-dev' => ['>2.1.0-dev', true],
+            '^2.0' => ['^2.0', false],
+            '2.0.2' => ['2.0.2', false],
+            '1.2.1' => ['1.2.1', false],
+            '>2.0' => ['>2.0', false],
+            '^1.0 || ^2.1' => ['^1.0 || ^2.1', false],
+            '*' => ['*', false],
+            'dev-master' => ['dev-master', false],
+            'garbage' => ['not a constraint', false],
+        ];
     }
 
     public function testAMissingInstallerRequirementIsCalledOut(): void
